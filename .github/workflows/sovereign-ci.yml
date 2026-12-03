@@ -212,7 +212,7 @@ jobs:
     name: test
     runs-on: ${{ fromJSON(inputs.runs_on) }}
     container:
-      image: localhost:5000/sovereign-ci:stable@sha256:70f2cdc9e537fe4447306d33c317fea33017f78f1ffa3b7af99095391419ef36
+      image: localhost:5000/sovereign-ci:stable@sha256:66f37b022e44927592f61679156c2db569ae299a5e6fdd43ac342eaff63c441d
       # infra#148 (PMAT-191): per-container CPU ceiling. Job containers run in
       # /system.slice/docker-*.scope (siblings of the runner service), so a
       # runner-service cgroup cap can't bound them; uncapped, a post-reboot
@@ -570,7 +570,7 @@ jobs:
     name: lint
     runs-on: ${{ fromJSON(inputs.runs_on) }}
     container:
-      image: localhost:5000/sovereign-ci:stable@sha256:70f2cdc9e537fe4447306d33c317fea33017f78f1ffa3b7af99095391419ef36
+      image: localhost:5000/sovereign-ci:stable@sha256:66f37b022e44927592f61679156c2db569ae299a5e6fdd43ac342eaff63c441d
       # infra#148 (PMAT-191): per-container CPU ceiling. Job containers run in
       # /system.slice/docker-*.scope (siblings of the runner service), so a
       # runner-service cgroup cap can't bound them; uncapped, a post-reboot
@@ -889,7 +889,7 @@ jobs:
         || github.event_name == 'workflow_dispatch') }}
     runs-on: ${{ fromJSON(inputs.runs_on) }}
     container:
-      image: localhost:5000/sovereign-ci:stable@sha256:70f2cdc9e537fe4447306d33c317fea33017f78f1ffa3b7af99095391419ef36
+      image: localhost:5000/sovereign-ci:stable@sha256:66f37b022e44927592f61679156c2db569ae299a5e6fdd43ac342eaff63c441d
       # infra#148 (PMAT-191): per-container CPU ceiling. Job containers run in
       # /system.slice/docker-*.scope (siblings of the runner service), so a
       # runner-service cgroup cap can't bound them; uncapped, a post-reboot
@@ -1261,7 +1261,7 @@ jobs:
     if: ${{ (!startsWith(github.event_name, 'pull_request') || github.event.pull_request.head.repo.full_name == github.repository) && inputs.run_benchmarks }}
     runs-on: ${{ fromJSON(inputs.runs_on) }}
     container:
-      image: localhost:5000/sovereign-ci:stable@sha256:70f2cdc9e537fe4447306d33c317fea33017f78f1ffa3b7af99095391419ef36
+      image: localhost:5000/sovereign-ci:stable@sha256:66f37b022e44927592f61679156c2db569ae299a5e6fdd43ac342eaff63c441d
       # Phase 3 §5.3 — sccache volumes (see test job for rationale).
       volumes:
         - /home/noah/data/sccache:/sccache
