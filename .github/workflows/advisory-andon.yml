@@ -30,6 +30,11 @@ on:
         required: false
         default: '["self-hosted","clean-room"]'
         type: string
+      gate_ref:
+        description: Pinned git ref/SHA of paiml/.github matching the caller's @<sha> pin.
+        required: false
+        default: main
+        type: string
       manifest_path:
         description: Path to Cargo.toml (default Cargo.toml; e.g. arbiter/Cargo.toml for infra).
         required: false
@@ -61,8 +66,21 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: paiml/.github
+          ref: ${{ inputs.gate_ref }}
           path: .paiml-dot-github
           persist-credentials: false
+
+      - name: Ensure cargo-deny is installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TOOL_CACHE/cargo-home-security/bin:$HOME/.cargo/bin:$PATH"
+          if ! command -v cargo-deny >/dev/null 2>&1; then
+            cargo install cargo-deny --version 0.16.2 --locked --root "$RUNNER_TOOL_CACHE/cargo-home-security"
+          fi
+          cargo deny --version
+          echo "$RUNNER_TOOL_CACHE/cargo-home-security/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Scan default branch and update rolling RustSec tracker
         shell: bash

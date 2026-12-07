@@ -33,10 +33,14 @@ usage() {
     exit 2
 }
 
-cleanup() {
-    case "${_TMP_DIR:-}" in
-        /tmp/rust-adv-gate.*) rm -rf "${_TMP_DIR:?}" ;;
+cleanup_dir() {
+    case "${1:-}" in
+        /tmp/rust-adv-gate.*) rm -rf "${1:?}" ;;
     esac
+}
+
+cleanup() {
+    cleanup_dir "${_TMP_DIR:-}"
     case "${_SELFTEST_DIR:-}" in
         /tmp/rust-adv-gate.selftest.*) rm -rf "${_SELFTEST_DIR:?}" ;;
     esac
@@ -145,6 +149,8 @@ run_gate() {
 
     _TMP_DIR=$(mktemp -d /tmp/rust-adv-gate.XXXXXX)
     local _this_tmp="$_TMP_DIR"
+    local raw_out="$_this_tmp/deny.out"
+    local empty_cfg="$_this_tmp/deny-empty.toml"
     raw_json="$_this_tmp/deny.jsonl"
     raw_err="$_this_tmp/deny.err"
     adv_keys="$_this_tmp/advisories.keys"
@@ -152,10 +158,14 @@ run_gate() {
     if [ -n "$adv_json" ]; then
         cat < "$adv_json" > "$raw_json"
     else
-        command -v cargo >/dev/null 2>&1 || { printf 'FAIL: cargo not found on PATH\n' >&2; return 2; }
-        command -v jq >/dev/null 2>&1 || { printf 'FAIL: jq not found on PATH\n' >&2; return 2; }
-        [ -f "$repo_dir/$manifest" ] || { printf 'FAIL: manifest not found: %s\n' "$repo_dir/$manifest" >&2; return 2; }
-        if cargo deny --manifest-path "$repo_dir/$manifest" --locked --format json check advisories >"$raw_json" 2>"$raw_err"; then
+        command -v cargo >/dev/null 2>&1 || { printf 'FAIL: cargo not found on PATH\n' >&2; cleanup_dir "$_this_tmp"; return 2; }
+        command -v cargo-deny >/dev/null 2>&1 || { printf 'FAIL: cargo-deny not found on PATH\n' >&2; cleanup_dir "$_this_tmp"; return 2; }
+        command -v jq >/dev/null 2>&1 || { printf 'FAIL: jq not found on PATH\n' >&2; cleanup_dir "$_this_tmp"; return 2; }
+        [ -f "$repo_dir/$manifest" ] || { printf 'FAIL: manifest not found: %s\n' "$repo_dir/$manifest" >&2; cleanup_dir "$_this_tmp"; return 2; }
+        # Ephemeral empty-ignore config ensures no repo deny.toml can allowlist/hide an advisory ID (R357 §4).
+        printf '[advisories]\nignore = []\n' > "$empty_cfg"
+        # cargo-deny --format json writes NDJSON diagnostics to stderr.
+        if cargo deny --manifest-path "$repo_dir/$manifest" --locked --config "$empty_cfg" --format json check advisories >"$raw_out" 2>"$raw_json"; then
             rc=0
         else
             rc=$?
@@ -165,22 +175,28 @@ run_gate() {
             0|1) ;;
             *)
                 printf 'FAIL: cargo deny exited %d (tool/config error)\n' "$rc" >&2
-                cat "$raw_err" >&2
+                cat "$raw_json" "$raw_out" >&2
+                cleanup_dir "$_this_tmp"
                 return 2
                 ;;
         esac
         if [ "$rc" -eq 1 ] && [ ! -s "$raw_json" ]; then
-            printf 'FAIL: cargo deny exited 1 with empty JSON output\n' >&2
-            cat "$raw_err" >&2
+            printf 'FAIL: cargo deny exited 1 with empty JSON output on stderr\n' >&2
+            cat "$raw_out" >&2
+            cleanup_dir "$_this_tmp"
             return 2
         fi
     fi
 
-    extract_advisories "$raw_json" "$adv_keys" || return 2
+    if ! extract_advisories "$raw_json" "$adv_keys"; then
+        cleanup_dir "$_this_tmp"
+        return 2
+    fi
 
     total_adv=$(wc -l < "$adv_keys" | tr -d ' ')
     if [ "$total_adv" -eq 0 ]; then
         printf 'rust-advisory-gate: PASS (0 advisories, event=%s, manifest=%s)\n' "$ev" "$manifest"
+        cleanup_dir "$_this_tmp"
         return 0
     fi
 
@@ -198,22 +214,28 @@ run_gate() {
             } >> "$SUMMARY_FILE"
         fi
         printf 'rust-advisory-gate: WARN (%s pre-existing advisories on %s; exit 0 per R357)\n' "$total_adv" "$ev"
+        cleanup_dir "$_this_tmp"
         return 0
     fi
 
     # pull_request: FAIL ONLY if this PR's own Cargo.lock diff adds or bumps into an affected crate@version.
-    [ -n "$base_sha" ] || { printf 'FAIL: --base-sha is required for --event pull_request\n' >&2; return 2; }
+    [ -n "$base_sha" ] || { printf 'FAIL: --base-sha is required for --event pull_request\n' >&2; cleanup_dir "$_this_tmp"; return 2; }
+    if ! git -C "$repo_dir" rev-parse --verify "${base_sha}^{commit}" >/dev/null 2>&1; then
+        printf 'FAIL: --base-sha %s is not a valid local commit (ensure fetch-depth: 0)\n' "$base_sha" >&2
+        cleanup_dir "$_this_tmp"
+        return 2
+    fi
     lock_dir=$(dirname "$manifest")
     if [ "$lock_dir" = "." ]; then
         lock_file="Cargo.lock"
     else
         lock_file="$lock_dir/Cargo.lock"
     fi
-    [ -f "$repo_dir/$lock_file" ] || { printf 'FAIL: lockfile not found: %s\n' "$repo_dir/$lock_file" >&2; return 2; }
+    [ -f "$repo_dir/$lock_file" ] || { printf 'FAIL: lockfile not found: %s\n' "$repo_dir/$lock_file" >&2; cleanup_dir "$_this_tmp"; return 2; }
 
-    base_pairs="$_TMP_DIR/base.pairs"
-    head_pairs="$_TMP_DIR/head.pairs"
-    added_pairs="$_TMP_DIR/added.pairs"
+    base_pairs="$_this_tmp/base.pairs"
+    head_pairs="$_this_tmp/head.pairs"
+    added_pairs="$_this_tmp/added.pairs"
 
     if git -C "$repo_dir" cat-file -e "${base_sha}:${lock_file}" 2>/dev/null; then
         git -C "$repo_dir" show "${base_sha}:${lock_file}" | parse_lock_pairs > "$base_pairs"
@@ -242,10 +264,12 @@ run_gate() {
     if [ "$pr_introduced" -gt 0 ]; then
         printf 'rust-advisory-gate: FAIL (%d advisory-affected crate(s) introduced by PR Cargo.lock diff; %d pre-existing warned)\n' \
             "$pr_introduced" "$pre_existing" >&2
+        cleanup_dir "$_this_tmp"
         return 1
     fi
 
     printf 'rust-advisory-gate: WARN (0 introduced by PR Cargo.lock diff; %d pre-existing warned; exit 0 per R357)\n' "$pre_existing"
+    cleanup_dir "$_this_tmp"
     return 0
 }
 
@@ -309,7 +333,12 @@ run_self_test() {
     run_gate "push" "Cargo.toml" "" "$vuln_sha" "$bad" "$repo" >/dev/null 2>&1 || rc=$?
     [ "$rc" -eq 2 ] || { printf 'self-test FAIL: F5 bad JSON must exit 2, got %d\n' "$rc" >&2; exit 1; }
 
-    printf 'rust-advisory-gate.sh --self-test: 5/5 PASS\n'
+    # F6: Invalid/unavailable base_sha -> fail closed (rc=2), never empty base set
+    rc=0
+    run_gate "pull_request" "Cargo.toml" "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" "$vuln_sha" "$adv" "$repo" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 2 ] || { printf 'self-test FAIL: F6 invalid base_sha must exit 2, got %d\n' "$rc" >&2; exit 1; }
+
+    printf 'rust-advisory-gate.sh --self-test: 6/6 PASS\n'
 }
 
 if [ "$SELF_TEST" -eq 1 ]; then

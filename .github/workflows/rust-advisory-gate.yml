@@ -19,6 +19,11 @@ on:
         required: false
         default: '["self-hosted","clean-room"]'
         type: string
+      gate_ref:
+        description: Pinned git ref/SHA of paiml/.github matching the caller's @<sha> pin
+        required: false
+        default: main
+        type: string
 
 permissions:
   contents: read
@@ -39,8 +44,21 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: paiml/.github
+          ref: ${{ inputs.gate_ref }}
           path: .paiml-dot-github
           persist-credentials: false
+
+      - name: Ensure cargo-deny is installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TOOL_CACHE/cargo-home-security/bin:$HOME/.cargo/bin:$PATH"
+          if ! command -v cargo-deny >/dev/null 2>&1; then
+            cargo install cargo-deny --version 0.16.2 --locked --root "$RUNNER_TOOL_CACHE/cargo-home-security"
+          fi
+          cargo deny --version
+          echo "$RUNNER_TOOL_CACHE/cargo-home-security/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - name: Run R357 Rust advisory gate (self-test + live)
         shell: bash
@@ -52,10 +70,14 @@ jobs:
           set -euo pipefail
           bash .paiml-dot-github/scripts/rust-advisory-gate-test.sh
           if [ "$GH_EVENT" = "pull_request" ]; then
+            BASE_SHA="$PR_BASE_SHA"
+            if git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+              BASE_SHA=$(git rev-parse HEAD^1)
+            fi
             bash .paiml-dot-github/scripts/rust-advisory-gate.sh \
               --event pull_request \
               --manifest "$MANIFEST_PATH" \
-              --base-sha "$PR_BASE_SHA" \
+              --base-sha "$BASE_SHA" \
               --head-sha HEAD
           else
             bash .paiml-dot-github/scripts/rust-advisory-gate.sh \

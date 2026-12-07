@@ -35,10 +35,14 @@ usage() {
     exit "$CANT"
 }
 
-cleanup() {
-    case "${_TMP_DIR:-}" in
-        /tmp/rust-adv-andon.*) rm -rf "${_TMP_DIR:?}" ;;
+cleanup_dir() {
+    case "${1:-}" in
+        /tmp/rust-adv-andon.*) rm -rf "${1:?}" ;;
     esac
+}
+
+cleanup() {
+    cleanup_dir "${_TMP_DIR:-}"
     case "${_SELFTEST_DIR:-}" in
         /tmp/rust-adv-andon.selftest.*) rm -rf "${_SELFTEST_DIR:?}" ;;
     esac
@@ -173,21 +177,30 @@ run_andon() {
     master_ref=$(normalize_master_issue "$master_raw") || return "$CANT"
 
     _TMP_DIR=$(mktemp -d /tmp/rust-adv-andon.XXXXXX)
-    raw_json="$_TMP_DIR/deny.jsonl"
-    raw_err="$_TMP_DIR/deny.err"
-    adv_keys="$_TMP_DIR/advisories.keys"
-    new_keys="$_TMP_DIR/new.keys"
+    local _this_tmp="$_TMP_DIR"
+    local raw_out="$_this_tmp/deny.out"
+    local empty_cfg="$_this_tmp/deny-empty.toml"
+    raw_json="$_this_tmp/deny.jsonl"
+    raw_err="$_this_tmp/deny.err"
+    adv_keys="$_this_tmp/advisories.keys"
+    new_keys="$_this_tmp/new.keys"
 
     if [ -n "$keys_in" ]; then
-        [ -f "$keys_in" ] || { printf 'COULD-NOT-CHECK: keys file not found: %s\n' "$keys_in" >&2; return "$CANT"; }
+        [ -f "$keys_in" ] || { printf 'COULD-NOT-CHECK: keys file not found: %s\n' "$keys_in" >&2; cleanup_dir "$_this_tmp"; return "$CANT"; }
         awk 'NF > 0 { print }' "$keys_in" | LC_ALL=C sort -u > "$adv_keys"
     elif [ -n "$adv_json" ]; then
         cat < "$adv_json" > "$raw_json"
-        extract_advisories "$raw_json" "$adv_keys" || return "$CANT"
+        if ! extract_advisories "$raw_json" "$adv_keys"; then
+            cleanup_dir "$_this_tmp"
+            return "$CANT"
+        fi
     else
-        command -v cargo >/dev/null 2>&1 || { printf 'COULD-NOT-CHECK: cargo not found on PATH\n' >&2; return "$CANT"; }
-        [ -f "$manifest" ] || { printf 'COULD-NOT-CHECK: manifest not found: %s\n' "$manifest" >&2; return "$CANT"; }
-        if cargo deny --manifest-path "$manifest" --locked --format json check advisories >"$raw_json" 2>"$raw_err"; then
+        command -v cargo >/dev/null 2>&1 || { printf 'COULD-NOT-CHECK: cargo not found on PATH\n' >&2; cleanup_dir "$_this_tmp"; return "$CANT"; }
+        command -v cargo-deny >/dev/null 2>&1 || { printf 'COULD-NOT-CHECK: cargo-deny not found on PATH\n' >&2; cleanup_dir "$_this_tmp"; return "$CANT"; }
+        [ -f "$manifest" ] || { printf 'COULD-NOT-CHECK: manifest not found: %s\n' "$manifest" >&2; cleanup_dir "$_this_tmp"; return "$CANT"; }
+        printf '[advisories]\nignore = []\n' > "$empty_cfg"
+        # cargo-deny --format json writes NDJSON diagnostics to stderr.
+        if cargo deny --manifest-path "$manifest" --locked --config "$empty_cfg" --format json check advisories >"$raw_out" 2>"$raw_json"; then
             rc=0
         else
             rc=$?
@@ -196,21 +209,27 @@ run_andon() {
             0|1) ;;
             *)
                 printf 'COULD-NOT-CHECK: cargo deny exited %d\n' "$rc" >&2
-                cat "$raw_err" >&2
+                cat "$raw_json" "$raw_out" >&2
+                cleanup_dir "$_this_tmp"
                 return "$CANT"
                 ;;
         esac
         if [ "$rc" -eq 1 ] && [ ! -s "$raw_json" ]; then
-            printf 'COULD-NOT-CHECK: cargo deny exited 1 with empty JSON output\n' >&2
-            cat "$raw_err" >&2
+            printf 'COULD-NOT-CHECK: cargo deny exited 1 with empty JSON output on stderr\n' >&2
+            cat "$raw_out" >&2
+            cleanup_dir "$_this_tmp"
             return "$CANT"
         fi
-        extract_advisories "$raw_json" "$adv_keys" || return "$CANT"
+        if ! extract_advisories "$raw_json" "$adv_keys"; then
+            cleanup_dir "$_this_tmp"
+            return "$CANT"
+        fi
     fi
 
     total_adv=$(wc -l < "$adv_keys" | tr -d ' ')
     printf 'findings on the default branch (%s): %s\n' "$repo" "$total_adv"
     if [ "$total_adv" -eq 0 ]; then
+        cleanup_dir "$_this_tmp"
         return 0
     fi
 
@@ -219,10 +238,12 @@ run_andon() {
 
     if ! issues_json=$("$gh_cmd" issue list --label advisory-andon --state open --limit 500 --json number,title,body,comments); then
         printf 'COULD-NOT-CHECK: gh issue list failed\n' >&2
+        cleanup_dir "$_this_tmp"
         return "$CANT"
     fi
     if ! jq -e 'type == "array"' <<< "$issues_json" >/dev/null 2>&1; then
         printf 'COULD-NOT-CHECK: gh issue list returned non-array JSON\n' >&2
+        cleanup_dir "$_this_tmp"
         return "$CANT"
     fi
 
@@ -237,9 +258,11 @@ run_andon() {
         body="${body}"$'\n\n'"${section}"
         if ! "$gh_cmd" issue create --label advisory-andon --title "$tracker_title" --body "$body" >/dev/null; then
             printf 'COULD-NOT-CHECK: gh issue create failed for %s\n' "$tracker_title" >&2
+            cleanup_dir "$_this_tmp"
             return "$CANT"
         fi
         printf 'andon tracker opened: %s (%s advisories)\n' "$tracker_title" "$total_adv"
+        cleanup_dir "$_this_tmp"
         return 0
     fi
 
@@ -252,7 +275,8 @@ run_andon() {
     : > "$new_keys"
     while IFS= read -r key; do
         [ -n "$key" ] || continue
-        if ! grep -qF -- "$key" <<< "$existing_text"; then
+        # Match backtick-delimited key so foo@1.0.1 never falsely matches foo@1.0.10.
+        if ! grep -qF -- "\`${key}\`" <<< "$existing_text"; then
             printf '%s\n' "$key" >> "$new_keys"
         fi
     done < "$adv_keys"
@@ -260,6 +284,7 @@ run_andon() {
     new_count=$(wc -l < "$new_keys" | tr -d ' ')
     if [ "$new_count" -eq 0 ]; then
         printf 'andon tracker #%s already up to date (0 new advisories)\n' "$existing_num"
+        cleanup_dir "$_this_tmp"
         return 0
     fi
 
@@ -272,9 +297,11 @@ run_andon() {
 
     if ! "$gh_cmd" issue comment "$existing_num" --body "$comment_body" >/dev/null; then
         printf 'COULD-NOT-CHECK: gh issue comment failed for #%s\n' "$existing_num" >&2
+        cleanup_dir "$_this_tmp"
         return "$CANT"
     fi
     printf 'andon tracker #%s updated (%s new advisories)\n' "$existing_num" "$new_count"
+    cleanup_dir "$_this_tmp"
     return 0
 }
 
@@ -387,7 +414,21 @@ STUB_EOF
         exit 1
     fi
 
-    # Run 4: gh issue list failure -> fail closed (exit 75), no issue created
+    # Run 4: prefix version dedup (1.0.10 recorded must NOT mask 1.0.1)
+    local adv_prefix1 adv_prefix2
+    adv_prefix1="$st_dir/adv_prefix1.jsonl"
+    adv_prefix2="$st_dir/adv_prefix2.jsonl"
+    printf '{"type":"diagnostic","fields":{"advisory":{"id":"RUSTSEC-9999-0003","package":"prefix-vuln"},"graphs":[{"Krate":{"name":"prefix-vuln","version":"1.0.10"}}]}}\n' > "$adv_prefix1"
+    printf '{"type":"diagnostic","fields":{"advisory":{"id":"RUSTSEC-9999-0003","package":"prefix-vuln"},"graphs":[{"Krate":{"name":"prefix-vuln","version":"1.0.1"}}]}}\n' > "$adv_prefix2"
+    STUB_GH_STATE="$state_file" STUB_GH_CALLS="$calls_file" \
+        run_andon "demo-repo" "Cargo.toml" "#42" "$adv_prefix1" "" "$stub_gh" >/dev/null
+    [ "$(jq '.[0].comments | length' "$state_file")" -eq 2 ] || { printf 'self-test FAIL: run 4a did not record 1.0.10\n' >&2; exit 1; }
+    STUB_GH_STATE="$state_file" STUB_GH_CALLS="$calls_file" \
+        run_andon "demo-repo" "Cargo.toml" "#42" "$adv_prefix2" "" "$stub_gh" >/dev/null
+    [ "$(jq '.[0].comments | length' "$state_file")" -eq 3 ] || { printf 'self-test FAIL: run 4b masked 1.0.1 behind 1.0.10\n' >&2; exit 1; }
+    jq -r '.[0].comments[2].body' "$state_file" | grep -qF '`RUSTSEC-9999-0003|prefix-vuln@1.0.1`' || { printf 'self-test FAIL: run 4b missing 1.0.1 key\n' >&2; exit 1; }
+
+    # Run 5: gh issue list failure -> fail closed (exit 75), no issue created
     if STUB_GH_STATE="$state_file" STUB_GH_CALLS="$calls_file" STUB_GH_FAIL_LIST=1 \
         run_andon "demo-repo" "Cargo.toml" "#42" "$adv1" "" "$stub_gh" >/dev/null 2>&1; then
         rc=0
@@ -396,7 +437,7 @@ STUB_EOF
     fi
     [ "$rc" -eq "$CANT" ] || { printf 'self-test FAIL: expected exit %d on gh failure, got %d\n' "$CANT" "$rc" >&2; exit 1; }
 
-    printf 'rust-advisory-andon.sh --self-test: 4/4 PASS\n'
+    printf 'rust-advisory-andon.sh --self-test: 5/5 PASS\n'
 }
 
 if [ "$SELF_TEST" -eq 1 ]; then

@@ -130,4 +130,78 @@ if grep -qE 'issue (create|comment)' "$f6_calls"; then
     exit 1
 fi
 
-printf 'rust-advisory-gate-test: PASS (F1..F6 + mutant killed)\n'
+# 4. F7: Live cargo-deny stderr + ephemeral empty --config + missing base_sha fail-closed
+f7_bin="$_TEST_TMP/f7-bin"
+f7_repo="$_TEST_TMP/f7-repo"
+mkdir -p "$f7_bin" "$f7_repo"
+
+cat > "$f7_bin/cargo-deny" <<'CD_EOF'
+#!/usr/bin/env bash
+exit 0
+CD_EOF
+chmod +x "$f7_bin/cargo-deny"
+
+cat > "$f7_bin/cargo" <<'CARGO_EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+cfg=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --config) cfg="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+if [ -z "$cfg" ] || [ ! -f "$cfg" ]; then
+    printf 'stub cargo: missing --config file\n' >&2
+    exit 2
+fi
+if ! grep -qF 'ignore = []' "$cfg"; then
+    printf 'stub cargo: --config did not enforce ignore = []\n' >&2
+    exit 2
+fi
+# Real cargo-deny --format json emits NDJSON diagnostics to stderr and exits 1.
+printf '{"type":"diagnostic","fields":{"advisory":{"id":"RUSTSEC-9999-0007","package":"stderr-vuln"},"graphs":[{"Krate":{"name":"stderr-vuln","version":"0.7.0"}}]}}\n' >&2
+exit 1
+CARGO_EOF
+chmod +x "$f7_bin/cargo"
+
+git -C "$f7_repo" init -q
+git -C "$f7_repo" config user.email "test@example.com"
+git -C "$f7_repo" config user.name "Test"
+printf '[package]\nname = "demo"\nversion = "0.1.0"\n' > "$f7_repo/Cargo.toml"
+printf 'version = 3\n\n[[package]]\nname = "safe-dep"\nversion = "1.0.0"\n' > "$f7_repo/Cargo.lock"
+git -C "$f7_repo" add Cargo.toml Cargo.lock
+git -C "$f7_repo" commit -q -m "base"
+f7_base=$(git -C "$f7_repo" rev-parse HEAD)
+
+printf 'version = 3\n\n[[package]]\nname = "safe-dep"\nversion = "1.0.0"\n\n[[package]]\nname = "stderr-vuln"\nversion = "0.7.0"\n' > "$f7_repo/Cargo.lock"
+git -C "$f7_repo" add Cargo.lock
+git -C "$f7_repo" commit -q -m "add stderr-vuln"
+f7_head=$(git -C "$f7_repo" rev-parse HEAD)
+
+# F7a: PR mode with stderr diagnostic + Cargo.lock addition -> exit 1 (FAIL)
+f7_rc=0
+env -C "$f7_repo" PATH="$f7_bin:$PATH" bash "$GATE" --event pull_request --base-sha "$f7_base" --head-sha "$f7_head" --manifest Cargo.toml >/dev/null 2>&1 || f7_rc=$?
+[ "$f7_rc" -eq 1 ] || { printf 'FAIL F7a: expected exit 1 from stderr cargo-deny in PR mode, got %d\n' "$f7_rc" >&2; exit 1; }
+
+# F7b: main mode with stderr diagnostic -> exit 0 (WARN)
+f7_rc=0
+env -C "$f7_repo" PATH="$f7_bin:$PATH" bash "$GATE" --event push --manifest Cargo.toml >/dev/null 2>&1 || f7_rc=$?
+[ "$f7_rc" -eq 0 ] || { printf 'FAIL F7b: expected exit 0 from stderr cargo-deny in main mode, got %d\n' "$f7_rc" >&2; exit 1; }
+
+# F7c: PR mode with non-existent base-sha -> exit 2 (fail-closed)
+f7_rc=0
+env -C "$f7_repo" PATH="$f7_bin:$PATH" bash "$GATE" --event pull_request --base-sha 0000000000000000000000000000000000000000 --head-sha "$f7_head" --manifest Cargo.toml >/dev/null 2>&1 || f7_rc=$?
+[ "$f7_rc" -eq 2 ] || { printf 'FAIL F7c: expected exit 2 on missing base-sha, got %d\n' "$f7_rc" >&2; exit 1; }
+
+# F7d: andon live cargo-deny stderr path -> creates tracker issue with stderr-vuln@0.7.0
+f7_state="$_TEST_TMP/f7-issues.json"
+f7_calls="$_TEST_TMP/f7-gh.calls"
+printf '[]\n' > "$f7_state"
+: > "$f7_calls"
+env -C "$f7_repo" PATH="$f7_bin:$PATH" F6_GH_STATE="$f7_state" F6_GH_CALLS="$f7_calls" \
+    bash "$ANDON" --repo demo-stderr --manifest Cargo.toml --master-issue "#99" --gh "$f6_gh" >/dev/null
+[ "$(jq 'length' "$f7_state")" -eq 1 ] || { printf 'FAIL F7d: andon live stderr run did not create tracker issue\n' >&2; exit 1; }
+jq -r '.[0].body' "$f7_state" | grep -qF '`RUSTSEC-9999-0007|stderr-vuln@0.7.0`' || { printf 'FAIL F7d: andon tracker missing stderr-vuln key\n' >&2; exit 1; }
+
+printf 'rust-advisory-gate-test: PASS (F1..F7 + mutant killed)\n'
