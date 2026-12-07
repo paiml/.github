@@ -199,8 +199,8 @@ run_andon() {
         command -v cargo-deny >/dev/null 2>&1 || { printf 'COULD-NOT-CHECK: cargo-deny not found on PATH\n' >&2; cleanup_dir "$_this_tmp"; return "$CANT"; }
         [ -f "$manifest" ] || { printf 'COULD-NOT-CHECK: manifest not found: %s\n' "$manifest" >&2; cleanup_dir "$_this_tmp"; return "$CANT"; }
         printf '[advisories]\nignore = []\n' > "$empty_cfg"
-        # cargo-deny --format json writes NDJSON diagnostics to stderr.
-        if cargo deny --manifest-path "$manifest" --locked --config "$empty_cfg" --format json check advisories >"$raw_out" 2>"$raw_json"; then
+        # cargo-deny --format json writes NDJSON diagnostics to stderr; --config belongs to `check`.
+        if cargo deny --manifest-path "$manifest" --locked --format json check --config "$empty_cfg" advisories >"$raw_out" 2>"$raw_json"; then
             rc=0
         else
             rc=$?
@@ -227,6 +227,12 @@ run_andon() {
     fi
 
     total_adv=$(wc -l < "$adv_keys" | tr -d ' ')
+    if [ "$rc" -eq 1 ] && [ "$total_adv" -eq 0 ]; then
+        printf 'COULD-NOT-CHECK: cargo deny exited 1 with 0 extracted advisory diagnostics (tool/db/locked error)\n' >&2
+        cat "$raw_json" "$raw_out" >&2
+        cleanup_dir "$_this_tmp"
+        return "$CANT"
+    fi
     printf 'findings on the default branch (%s): %s\n' "$repo" "$total_adv"
     if [ "$total_adv" -eq 0 ]; then
         cleanup_dir "$_this_tmp"

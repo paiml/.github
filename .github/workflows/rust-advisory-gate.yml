@@ -20,9 +20,8 @@ on:
         default: '["self-hosted","clean-room"]'
         type: string
       gate_ref:
-        description: Pinned git ref/SHA of paiml/.github matching the caller's @<sha> pin
-        required: false
-        default: main
+        description: Pinned 40-hex commit SHA of paiml/.github matching the caller's @<sha> pin
+        required: true
         type: string
 
 permissions:
@@ -40,6 +39,17 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Verify gate_ref is a pinned 40-hex commit SHA
+        shell: bash
+        env:
+          GATE_REF: ${{ inputs.gate_ref }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$GATE_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            printf 'FAIL: inputs.gate_ref must be a 40-hex commit SHA, got: %s\n' "$GATE_REF" >&2
+            exit 2
+          fi
+
       - name: Checkout shared gate script (paiml/.github)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,7 +64,7 @@ jobs:
           set -euo pipefail
           export PATH="$RUNNER_TOOL_CACHE/cargo-home-security/bin:$HOME/.cargo/bin:$PATH"
           if ! command -v cargo-deny >/dev/null 2>&1; then
-            cargo install cargo-deny --version 0.16.2 --locked --root "$RUNNER_TOOL_CACHE/cargo-home-security"
+            cargo install cargo-deny --version 0.19.0 --locked --root "$RUNNER_TOOL_CACHE/cargo-home-security"
           fi
           cargo deny --version
           echo "$RUNNER_TOOL_CACHE/cargo-home-security/bin" >> "$GITHUB_PATH"
@@ -70,14 +80,10 @@ jobs:
           set -euo pipefail
           bash .paiml-dot-github/scripts/rust-advisory-gate-test.sh
           if [ "$GH_EVENT" = "pull_request" ]; then
-            BASE_SHA="$PR_BASE_SHA"
-            if git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
-              BASE_SHA=$(git rev-parse HEAD^1)
-            fi
             bash .paiml-dot-github/scripts/rust-advisory-gate.sh \
               --event pull_request \
               --manifest "$MANIFEST_PATH" \
-              --base-sha "$BASE_SHA" \
+              --base-sha "$PR_BASE_SHA" \
               --head-sha HEAD
           else
             bash .paiml-dot-github/scripts/rust-advisory-gate.sh \

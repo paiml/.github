@@ -15,8 +15,9 @@ name: Advisory andon
 #   permissions: { contents: read, issues: write }
 #   jobs:
 #     andon:
-#       uses: paiml/.github/.github/workflows/advisory-andon.yml@<sha>
+#       uses: paiml/.github/.github/workflows/advisory-andon.yml@<40-hex-sha>
 #       with:
+#         gate_ref: <40-hex-sha>
 #         manifest_path: Cargo.toml
 #         master_issue: '#123'
 #
@@ -31,9 +32,8 @@ on:
         default: '["self-hosted","clean-room"]'
         type: string
       gate_ref:
-        description: Pinned git ref/SHA of paiml/.github matching the caller's @<sha> pin.
-        required: false
-        default: main
+        description: Pinned 40-hex commit SHA of paiml/.github matching the caller's @<sha> pin.
+        required: true
         type: string
       manifest_path:
         description: Path to Cargo.toml (default Cargo.toml; e.g. arbiter/Cargo.toml for infra).
@@ -62,6 +62,17 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Verify gate_ref is a pinned 40-hex commit SHA
+        shell: bash
+        env:
+          GATE_REF: ${{ inputs.gate_ref }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$GATE_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            printf 'COULD-NOT-CHECK: inputs.gate_ref must be a 40-hex commit SHA, got: %s\n' "$GATE_REF" >&2
+            exit 75
+          fi
+
       - name: Checkout shared andon script (paiml/.github)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -76,7 +87,7 @@ jobs:
           set -euo pipefail
           export PATH="$RUNNER_TOOL_CACHE/cargo-home-security/bin:$HOME/.cargo/bin:$PATH"
           if ! command -v cargo-deny >/dev/null 2>&1; then
-            cargo install cargo-deny --version 0.16.2 --locked --root "$RUNNER_TOOL_CACHE/cargo-home-security"
+            cargo install cargo-deny --version 0.19.0 --locked --root "$RUNNER_TOOL_CACHE/cargo-home-security"
           fi
           cargo deny --version
           echo "$RUNNER_TOOL_CACHE/cargo-home-security/bin" >> "$GITHUB_PATH"
@@ -89,9 +100,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           MANIFEST_PATH: ${{ inputs.manifest_path }}
           MASTER_ISSUE: ${{ inputs.master_issue }}
-          TARGET_REPO: ${{ github.event.repository.name }}
+          TARGET_REPO_FULL: ${{ github.repository }}
         run: |
           set -euo pipefail
+          TARGET_REPO="${TARGET_REPO_FULL##*/}"
           bash .paiml-dot-github/scripts/rust-advisory-andon.sh --self-test
           bash .paiml-dot-github/scripts/rust-advisory-andon.sh \
             --repo "$TARGET_REPO" \

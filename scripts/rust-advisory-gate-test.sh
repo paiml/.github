@@ -144,13 +144,24 @@ chmod +x "$f7_bin/cargo-deny"
 cat > "$f7_bin/cargo" <<'CARGO_EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+seen_check=0
 cfg=""
 while [ $# -gt 0 ]; do
     case "$1" in
-        --config) cfg="$2"; shift 2 ;;
+        check) seen_check=1; shift ;;
+        --config)
+            if [ "$seen_check" -ne 1 ]; then
+                printf 'stub cargo: --config must follow check subcommand\n' >&2
+                exit 2
+            fi
+            cfg="$2"; shift 2 ;;
         *) shift ;;
     esac
 done
+if [ "$seen_check" -ne 1 ]; then
+    printf 'stub cargo: missing check subcommand\n' >&2
+    exit 2
+fi
 if [ -z "$cfg" ] || [ ! -f "$cfg" ]; then
     printf 'stub cargo: missing --config file\n' >&2
     exit 2
@@ -158,6 +169,11 @@ fi
 if ! grep -qF 'ignore = []' "$cfg"; then
     printf 'stub cargo: --config did not enforce ignore = []\n' >&2
     exit 2
+fi
+if [ -n "${STUB_CARGO_LOG_ERROR_ONLY:-}" ]; then
+    # Valid JSON log error with 0 advisory diagnostics + exit 1 (must fail closed).
+    printf '{"type":"log","fields":{"level":"ERROR","message":"failed to load advisory db"}}\n' >&2
+    exit 1
 fi
 # Real cargo-deny --format json emits NDJSON diagnostics to stderr and exits 1.
 printf '{"type":"diagnostic","fields":{"advisory":{"id":"RUSTSEC-9999-0007","package":"stderr-vuln"},"graphs":[{"Krate":{"name":"stderr-vuln","version":"0.7.0"}}]}}\n' >&2
@@ -204,4 +220,62 @@ env -C "$f7_repo" PATH="$f7_bin:$PATH" F6_GH_STATE="$f7_state" F6_GH_CALLS="$f7_
 [ "$(jq 'length' "$f7_state")" -eq 1 ] || { printf 'FAIL F7d: andon live stderr run did not create tracker issue\n' >&2; exit 1; }
 jq -r '.[0].body' "$f7_state" | grep -qF '`RUSTSEC-9999-0007|stderr-vuln@0.7.0`' || { printf 'FAIL F7d: andon tracker missing stderr-vuln key\n' >&2; exit 1; }
 
-printf 'rust-advisory-gate-test: PASS (F1..F7 + mutant killed)\n'
+# F7e: exit 1 with valid JSON log error and 0 advisories -> fail closed (exit 2 gate, exit 75 andon)
+f7_rc=0
+env -C "$f7_repo" PATH="$f7_bin:$PATH" STUB_CARGO_LOG_ERROR_ONLY=1 bash "$GATE" --event push --manifest Cargo.toml >/dev/null 2>&1 || f7_rc=$?
+[ "$f7_rc" -eq 2 ] || { printf 'FAIL F7e: gate must exit 2 on rc=1 with 0 advisories, got %d\n' "$f7_rc" >&2; exit 1; }
+
+f7_rc=0
+env -C "$f7_repo" PATH="$f7_bin:$PATH" STUB_CARGO_LOG_ERROR_ONLY=1 F6_GH_STATE="$f7_state" F6_GH_CALLS="$f7_calls" \
+    bash "$ANDON" --repo demo-stderr --manifest Cargo.toml --gh "$f6_gh" >/dev/null 2>&1 || f7_rc=$?
+[ "$f7_rc" -eq 75 ] || { printf 'FAIL F7e: andon must exit 75 on rc=1 with 0 advisories, got %d\n' "$f7_rc" >&2; exit 1; }
+
+# F7f: --self-test must not pollute GITHUB_STEP_SUMMARY
+f7_summary="$_TEST_TMP/f7-summary.md"
+: > "$f7_summary"
+GITHUB_STEP_SUMMARY="$f7_summary" bash "$GATE" --self-test >/dev/null
+[ ! -s "$f7_summary" ] || { printf 'FAIL F7f: --self-test wrote to GITHUB_STEP_SUMMARY\n' >&2; exit 1; }
+
+# F7g: PR merge commit uses HEAD^1 (not stale PR base SHA) so main's lockfile change is not blamed on PR
+f7_merge_repo="$_TEST_TMP/f7-merge-repo"
+mkdir -p "$f7_merge_repo"
+git -C "$f7_merge_repo" init -q
+git -C "$f7_merge_repo" config core.hooksPath /dev/null
+git -C "$f7_merge_repo" config user.email "test@example.com"
+git -C "$f7_merge_repo" config user.name "Test"
+printf '[package]\nname = "demo"\nversion = "0.1.0"\n' > "$f7_merge_repo/Cargo.toml"
+printf 'version = 3\n\n[[package]]\nname = "safe-dep"\nversion = "1.0.0"\n' > "$f7_merge_repo/Cargo.lock"
+printf 'hello\n' > "$f7_merge_repo/README.md"
+git -C "$f7_merge_repo" add Cargo.toml Cargo.lock README.md
+git -C "$f7_merge_repo" commit -q -m "base0"
+f7_m_base0=$(git -C "$f7_merge_repo" rev-parse HEAD)
+
+# Branch PR from base0 touching only README.md
+git -C "$f7_merge_repo" checkout -q -b pr-branch
+printf 'hello pr\n' > "$f7_merge_repo/README.md"
+git -C "$f7_merge_repo" add README.md
+git -C "$f7_merge_repo" commit -q -m "pr doc tweak"
+
+# Meanwhile main advances and adds stderr-vuln@0.7.0
+git -C "$f7_merge_repo" checkout -q -
+printf 'version = 3\n\n[[package]]\nname = "safe-dep"\nversion = "1.0.0"\n\n[[package]]\nname = "stderr-vuln"\nversion = "0.7.0"\n' > "$f7_merge_repo/Cargo.lock"
+git -C "$f7_merge_repo" add Cargo.lock
+git -C "$f7_merge_repo" commit -q -m "main adds stderr-vuln"
+
+# GitHub PR merge commit: HEAD^1 = main (has stderr-vuln), HEAD^2 = pr-branch (no lock change)
+git -C "$f7_merge_repo" merge -q --no-ff pr-branch -m "merge pr into main"
+f7_rc=0
+env -C "$f7_merge_repo" PATH="$f7_bin:$PATH" bash "$GATE" --event pull_request --base-sha "$f7_m_base0" --head-sha HEAD --manifest Cargo.toml >/dev/null 2>&1 || f7_rc=$?
+[ "$f7_rc" -eq 0 ] || { printf 'FAIL F7g: PR merge commit with stale base0 should WARN (exit 0), got %d\n' "$f7_rc" >&2; exit 1; }
+
+# F7h: Reusable workflow invariants (pinned gate_ref required, no default main, CVSS 4.0 cargo-deny, schedule-safe repo)
+REPO_ROOT=$(cd "$HERE/.." && pwd)
+GATE_WF="$REPO_ROOT/.github/workflows/rust-advisory-gate.yml"
+ANDON_WF="$REPO_ROOT/.github/workflows/advisory-andon.yml"
+! grep -qE '^[[:space:]]*default:[[:space:]]*main[[:space:]]*$' "$GATE_WF" || { printf 'FAIL F7h: gate workflow must not default gate_ref to main\n' >&2; exit 1; }
+! grep -qE '^[[:space:]]*default:[[:space:]]*main[[:space:]]*$' "$ANDON_WF" || { printf 'FAIL F7h: andon workflow must not default gate_ref to main\n' >&2; exit 1; }
+grep -qF 'cargo-deny --version 0.19.0' "$GATE_WF" || { printf 'FAIL F7h: gate workflow must pin cargo-deny 0.19.0\n' >&2; exit 1; }
+grep -qF 'cargo-deny --version 0.19.0' "$ANDON_WF" || { printf 'FAIL F7h: andon workflow must pin cargo-deny 0.19.0\n' >&2; exit 1; }
+! grep -qF 'github.event.repository.name' "$ANDON_WF" || { printf 'FAIL F7h: andon workflow must not use schedule-empty github.event.repository.name\n' >&2; exit 1; }
+
+printf 'rust-advisory-gate-test: PASS (F1..F7h + mutant killed)\n'

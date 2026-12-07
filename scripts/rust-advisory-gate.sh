@@ -164,8 +164,8 @@ run_gate() {
         [ -f "$repo_dir/$manifest" ] || { printf 'FAIL: manifest not found: %s\n' "$repo_dir/$manifest" >&2; cleanup_dir "$_this_tmp"; return 2; }
         # Ephemeral empty-ignore config ensures no repo deny.toml can allowlist/hide an advisory ID (R357 §4).
         printf '[advisories]\nignore = []\n' > "$empty_cfg"
-        # cargo-deny --format json writes NDJSON diagnostics to stderr.
-        if cargo deny --manifest-path "$repo_dir/$manifest" --locked --config "$empty_cfg" --format json check advisories >"$raw_out" 2>"$raw_json"; then
+        # cargo-deny --format json writes NDJSON diagnostics to stderr; --config belongs to the `check` subcommand.
+        if cargo deny --manifest-path "$repo_dir/$manifest" --locked --format json check --config "$empty_cfg" advisories >"$raw_out" 2>"$raw_json"; then
             rc=0
         else
             rc=$?
@@ -194,6 +194,12 @@ run_gate() {
     fi
 
     total_adv=$(wc -l < "$adv_keys" | tr -d ' ')
+    if [ "$rc" -eq 1 ] && [ "$total_adv" -eq 0 ]; then
+        printf 'FAIL: cargo deny exited 1 with 0 extracted advisory diagnostics (tool/db/locked error)\n' >&2
+        cat "$raw_json" "$raw_out" >&2
+        cleanup_dir "$_this_tmp"
+        return 2
+    fi
     if [ "$total_adv" -eq 0 ]; then
         printf 'rust-advisory-gate: PASS (0 advisories, event=%s, manifest=%s)\n' "$ev" "$manifest"
         cleanup_dir "$_this_tmp"
@@ -225,6 +231,10 @@ run_gate() {
         cleanup_dir "$_this_tmp"
         return 2
     fi
+    local effective_base="$base_sha"
+    if git -C "$repo_dir" rev-parse --verify "${head_sha}^2" >/dev/null 2>&1; then
+        effective_base=$(git -C "$repo_dir" rev-parse "${head_sha}^1")
+    fi
     lock_dir=$(dirname "$manifest")
     if [ "$lock_dir" = "." ]; then
         lock_file="Cargo.lock"
@@ -237,8 +247,8 @@ run_gate() {
     head_pairs="$_this_tmp/head.pairs"
     added_pairs="$_this_tmp/added.pairs"
 
-    if git -C "$repo_dir" cat-file -e "${base_sha}:${lock_file}" 2>/dev/null; then
-        git -C "$repo_dir" show "${base_sha}:${lock_file}" | parse_lock_pairs > "$base_pairs"
+    if git -C "$repo_dir" cat-file -e "${effective_base}:${lock_file}" 2>/dev/null; then
+        git -C "$repo_dir" show "${effective_base}:${lock_file}" | parse_lock_pairs > "$base_pairs"
     else
         : > "$base_pairs"
     fi
@@ -274,6 +284,8 @@ run_gate() {
 }
 
 run_self_test() {
+    local saved_summary="$SUMMARY_FILE"
+    SUMMARY_FILE=""
     local st_dir
     st_dir=$(mktemp -d /tmp/rust-adv-gate.selftest.XXXXXX)
     _SELFTEST_DIR="$st_dir"
@@ -338,6 +350,7 @@ run_self_test() {
     run_gate "pull_request" "Cargo.toml" "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" "$vuln_sha" "$adv" "$repo" >/dev/null 2>&1 || rc=$?
     [ "$rc" -eq 2 ] || { printf 'self-test FAIL: F6 invalid base_sha must exit 2, got %d\n' "$rc" >&2; exit 1; }
 
+    SUMMARY_FILE="$saved_summary"
     printf 'rust-advisory-gate.sh --self-test: 6/6 PASS\n'
 }
 
