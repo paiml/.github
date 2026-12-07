@@ -114,20 +114,21 @@ extract_advisories() {
         printf 'FAIL: malformed advisory JSON in %s\n' "$json_file" >&2
         return 2
     fi
-    # Fail closed if any advisory diagnostic lacks a non-empty graphs array with Krate name & version.
+    # Fail closed if any advisory diagnostic lacks an advisory.id or a non-empty graphs array with Krate name & version.
     local bad_diag
     bad_diag=$(jq -rs '
         map(
           select(.type == "diagnostic" and .fields.advisory != null)
           | select(
-              ((.fields.graphs | type) != "array")
+              ((.fields.advisory.id // "") == "")
+              or ((.fields.graphs | type) != "array")
               or ((.fields.graphs | length) == 0)
               or any(.fields.graphs[]; ((.Krate.name // "") == "") or ((.Krate.version // "") == ""))
             )
         ) | length
     ' "$json_file")
     if [ "$bad_diag" -gt 0 ]; then
-        printf 'FAIL: %d advisory diagnostic(s) missing graphs/Krate version in %s\n' "$bad_diag" "$json_file" >&2
+        printf 'FAIL: %d advisory diagnostic(s) missing advisory.id or graphs/Krate version in %s\n' "$bad_diag" "$json_file" >&2
         return 2
     fi
     jq -rs '
@@ -248,6 +249,12 @@ run_gate() {
     local effective_base="$base_sha"
     if git -C "$repo_dir" rev-parse --verify "${head_sha}^2" >/dev/null 2>&1; then
         effective_base=$(git -C "$repo_dir" rev-parse "${head_sha}^1")
+    else
+        if ! effective_base=$(git -C "$repo_dir" merge-base "$base_sha" "$head_sha" 2>/dev/null); then
+            printf 'FAIL: no common merge-base between %s and %s\n' "$base_sha" "$head_sha" >&2
+            cleanup_dir "$_this_tmp"
+            return 2
+        fi
     fi
     case "$manifest" in
         /*)
@@ -256,24 +263,43 @@ run_gate() {
             return 2
             ;;
     esac
+    # Resolve Cargo's workspace-root Cargo.lock (outermost ancestor with [workspace] in Cargo.toml),
+    # falling back to the nearest Cargo.lock if no ancestor declares [workspace].
     lock_dir=$(dirname "$manifest")
-    lock_file=""
+    local ws_dir="" nearest_lock="" cur_dir="$lock_dir" next_dir=""
     while true; do
-        if [ "$lock_dir" = "." ] || [ "$lock_dir" = "/" ] || [ -z "$lock_dir" ]; then
-            if [ -f "$repo_dir/Cargo.lock" ]; then
-                lock_file="Cargo.lock"
-            fi
+        local candidate_toml candidate_lock
+        if [ "$cur_dir" = "." ] || [ "$cur_dir" = "/" ] || [ -z "$cur_dir" ]; then
+            candidate_toml="Cargo.toml"
+            candidate_lock="Cargo.lock"
+        else
+            candidate_toml="$cur_dir/Cargo.toml"
+            candidate_lock="$cur_dir/Cargo.lock"
+        fi
+        if [ -f "$repo_dir/$candidate_toml" ] && grep -qE '^[[:space:]]*\[workspace\]' "$repo_dir/$candidate_toml"; then
+            ws_dir="$cur_dir"
+        fi
+        if [ -z "$nearest_lock" ] && [ -f "$repo_dir/$candidate_lock" ]; then
+            nearest_lock="$candidate_lock"
+        fi
+        if [ "$cur_dir" = "." ] || [ "$cur_dir" = "/" ] || [ -z "$cur_dir" ]; then
             break
         fi
-        if [ -f "$repo_dir/$lock_dir/Cargo.lock" ]; then
-            lock_file="$lock_dir/Cargo.lock"
-            break
-        fi
-        local next_dir
-        next_dir=$(dirname "$lock_dir")
-        [ "$next_dir" != "$lock_dir" ] || break
-        lock_dir="$next_dir"
+        next_dir=$(dirname "$cur_dir")
+        [ "$next_dir" != "$cur_dir" ] || break
+        cur_dir="$next_dir"
     done
+    lock_file=""
+    if [ -n "$ws_dir" ]; then
+        if [ "$ws_dir" = "." ] || [ "$ws_dir" = "/" ]; then
+            [ -f "$repo_dir/Cargo.lock" ] && lock_file="Cargo.lock"
+        else
+            [ -f "$repo_dir/$ws_dir/Cargo.lock" ] && lock_file="$ws_dir/Cargo.lock"
+        fi
+    fi
+    if [ -z "$lock_file" ]; then
+        lock_file="$nearest_lock"
+    fi
     [ -n "$lock_file" ] || { printf 'FAIL: Cargo.lock not found for manifest %s in %s\n' "$manifest" "$repo_dir" >&2; cleanup_dir "$_this_tmp"; return 2; }
 
     base_pairs="$_this_tmp/base.pairs"
@@ -416,8 +442,34 @@ run_self_test() {
     grep -qF '### Rust Advisory Gate (WARN' "$warn_sum" || { printf 'self-test FAIL: F11 summary missing WARN heading\n' >&2; exit 1; }
     grep -qF '| `RUSTSEC-9999-0001` | `demo-vuln@0.1.0` |' "$warn_sum" || { printf 'self-test FAIL: F11 summary missing advisory row\n' >&2; exit 1; }
 
+    # F12: Non-merge PR branch with advanced base (main fixed demo-vuln@0.1.0 -> 0.1.1 after branch point) uses merge-base -> WARN (rc=0)
+    git -C "$repo" checkout -q -b pr-from-vuln "$vuln_sha"
+    printf 'pr doc change\n' > "$repo/README.md"
+    git -C "$repo" add README.md
+    git -C "$repo" commit -q -m "pr doc tweak without touching Cargo.lock"
+    local pr_from_vuln_sha
+    pr_from_vuln_sha=$(git -C "$repo" rev-parse HEAD)
+    run_gate "pull_request" "Cargo.toml" "$fixed_sha" "$pr_from_vuln_sha" "$adv" "$repo" >/dev/null || { printf 'self-test FAIL: F12 non-merge PR with advanced base must use merge-base and exit 0\n' >&2; exit 1; }
+
+    # F13: Workspace member with stale local Cargo.lock resolves workspace-root Cargo.lock (exits 1 when root adds vuln)
+    git -C "$repo" checkout -q "$vuln_sha"
+    printf '[workspace]\nmembers = ["crates/sub"]\n' > "$repo/Cargo.toml"
+    mkdir -p "$repo/crates/sub"
+    printf '[package]\nname = "sub"\nversion = "0.1.0"\n' > "$repo/crates/sub/Cargo.toml"
+    printf '[[package]]\nname = "foo"\nversion = "1.0.0"\n' > "$repo/crates/sub/Cargo.lock"
+    rc=0
+    run_gate "pull_request" "crates/sub/Cargo.toml" "$base_sha" "$vuln_sha" "$adv" "$repo" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 1 ] || { printf 'self-test FAIL: F13 workspace member with stale local Cargo.lock must diff workspace-root Cargo.lock and exit 1, got %d\n' "$rc" >&2; exit 1; }
+
+    # F14: Advisory diagnostic with empty advisory.id fails closed (rc=2)
+    local noid="$st_dir/noid.jsonl"
+    printf '{"type":"diagnostic","fields":{"advisory":{"id":"","package":"demo-vuln"},"graphs":[{"Krate":{"name":"demo-vuln","version":"0.1.0"}}]}}\n' > "$noid"
+    rc=0
+    run_gate "pull_request" "Cargo.toml" "$base_sha" "$vuln_sha" "$noid" "$repo" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 2 ] || { printf 'self-test FAIL: F14 empty advisory.id must exit 2, got %d\n' "$rc" >&2; exit 1; }
+
     SUMMARY_FILE="$saved_summary"
-    printf 'rust-advisory-gate.sh --self-test: 11/11 PASS\n'
+    printf 'rust-advisory-gate.sh --self-test: 14/14 PASS\n'
 }
 
 if [ "$SELF_TEST" -eq 1 ]; then

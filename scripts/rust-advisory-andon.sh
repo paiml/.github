@@ -114,14 +114,15 @@ extract_advisories() {
         map(
           select(.type == "diagnostic" and .fields.advisory != null)
           | select(
-              ((.fields.graphs | type) != "array")
+              ((.fields.advisory.id // "") == "")
+              or ((.fields.graphs | type) != "array")
               or ((.fields.graphs | length) == 0)
               or any(.fields.graphs[]; ((.Krate.name // "") == "") or ((.Krate.version // "") == ""))
             )
         ) | length
     ' "$json_file")
     if [ "$bad_diag" -gt 0 ]; then
-        printf 'COULD-NOT-CHECK: %d advisory diagnostic(s) missing graphs/Krate version in %s\n' "$bad_diag" "$json_file" >&2
+        printf 'COULD-NOT-CHECK: %d advisory diagnostic(s) missing advisory.id or graphs/Krate version in %s\n' "$bad_diag" "$json_file" >&2
         return "$CANT"
     fi
     jq -rs '
