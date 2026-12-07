@@ -247,7 +247,10 @@ run_gate() {
         return 2
     fi
     local effective_base="$base_sha"
-    if git -C "$repo_dir" rev-parse --verify "${head_sha}^2" >/dev/null 2>&1; then
+    # Use HEAD^1 ONLY for GitHub's synthetic PR merge commit (2 parents where base_sha is an ancestor of HEAD^1).
+    # For a PR's own "merge main into branch" commit (where HEAD^1 is the PR branch) or non-merge heads, use git merge-base.
+    if git -C "$repo_dir" rev-parse --verify "${head_sha}^2" >/dev/null 2>&1 \
+        && git -C "$repo_dir" merge-base --is-ancestor "$base_sha" "${head_sha}^1" 2>/dev/null; then
         effective_base=$(git -C "$repo_dir" rev-parse "${head_sha}^1")
     else
         if ! effective_base=$(git -C "$repo_dir" merge-base "$base_sha" "$head_sha" 2>/dev/null); then
@@ -263,7 +266,7 @@ run_gate() {
             return 2
             ;;
     esac
-    # Resolve Cargo's workspace-root Cargo.lock (outermost ancestor with [workspace] in Cargo.toml),
+    # Resolve Cargo's workspace-root Cargo.lock (nearest ancestor with [workspace] in Cargo.toml, matching Cargo),
     # falling back to the nearest Cargo.lock if no ancestor declares [workspace].
     lock_dir=$(dirname "$manifest")
     local ws_dir="" nearest_lock="" cur_dir="$lock_dir" next_dir=""
@@ -276,7 +279,7 @@ run_gate() {
             candidate_toml="$cur_dir/Cargo.toml"
             candidate_lock="$cur_dir/Cargo.lock"
         fi
-        if [ -f "$repo_dir/$candidate_toml" ] && grep -qE '^[[:space:]]*\[workspace\]' "$repo_dir/$candidate_toml"; then
+        if [ -z "$ws_dir" ] && [ -f "$repo_dir/$candidate_toml" ] && grep -qE '^[[:space:]]*\[workspace\]' "$repo_dir/$candidate_toml"; then
             ws_dir="$cur_dir"
         fi
         if [ -z "$nearest_lock" ] && [ -f "$repo_dir/$candidate_lock" ]; then
@@ -468,8 +471,42 @@ run_self_test() {
     run_gate "pull_request" "Cargo.toml" "$base_sha" "$vuln_sha" "$noid" "$repo" >/dev/null 2>&1 || rc=$?
     [ "$rc" -eq 2 ] || { printf 'self-test FAIL: F14 empty advisory.id must exit 2, got %d\n' "$rc" >&2; exit 1; }
 
+    # F15: PR branch that adds demo-vuln@0.1.0 then merges main into PR branch (real 2-parent merge commit) STILL exits 1
+    git -C "$repo" checkout -q -b main-adv "$base_sha"
+    printf 'main doc\n' > "$repo/MAIN.md"
+    git -C "$repo" add MAIN.md
+    git -C "$repo" commit -q -m "main advances"
+    local main_adv_sha
+    main_adv_sha=$(git -C "$repo" rev-parse HEAD)
+    git -C "$repo" checkout -q -b pr-merge-main "$vuln_sha"
+    git -C "$repo" merge -q --no-ff "$main_adv_sha" -m "merge main into pr"
+    local pr_merged_sha
+    pr_merged_sha=$(git -C "$repo" rev-parse HEAD)
+    rc=0
+    run_gate "pull_request" "Cargo.toml" "$main_adv_sha" "$pr_merged_sha" "$adv" "$repo" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 1 ] || { printf 'self-test FAIL: F15 PR merging main after adding vuln must exit 1, got %d\n' "$rc" >&2; exit 1; }
+
+    # F16: Nested standalone workspace (arbiter/Cargo.toml with [workspace]) resolves arbiter/Cargo.lock, not outer root Cargo.lock
+    git -C "$repo" checkout -q -b nested-ws "$base_sha"
+    printf '[workspace]\nmembers = []\n' > "$repo/Cargo.toml"
+    mkdir -p "$repo/arbiter"
+    printf '[workspace]\nmembers = ["."]\n[package]\nname = "arbiter"\nversion = "0.1.0"\n' > "$repo/arbiter/Cargo.toml"
+    printf '[[package]]\nname = "foo"\nversion = "1.0.0"\n' > "$repo/arbiter/Cargo.lock"
+    git -C "$repo" add Cargo.toml arbiter/Cargo.toml arbiter/Cargo.lock
+    git -C "$repo" commit -q -m "nested workspace base"
+    local nested_base
+    nested_base=$(git -C "$repo" rev-parse HEAD)
+    printf '[[package]]\nname = "foo"\nversion = "1.0.0"\n\n[[package]]\nname = "demo-vuln"\nversion = "0.1.0"\n' > "$repo/arbiter/Cargo.lock"
+    git -C "$repo" add arbiter/Cargo.lock
+    git -C "$repo" commit -q -m "nested workspace adds vuln"
+    local nested_head
+    nested_head=$(git -C "$repo" rev-parse HEAD)
+    rc=0
+    run_gate "pull_request" "arbiter/Cargo.toml" "$nested_base" "$nested_head" "$adv" "$repo" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 1 ] || { printf 'self-test FAIL: F16 nested standalone workspace must diff arbiter/Cargo.lock and exit 1, got %d\n' "$rc" >&2; exit 1; }
+
     SUMMARY_FILE="$saved_summary"
-    printf 'rust-advisory-gate.sh --self-test: 14/14 PASS\n'
+    printf 'rust-advisory-gate.sh --self-test: 16/16 PASS\n'
 }
 
 if [ "$SELF_TEST" -eq 1 ]; then

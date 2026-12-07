@@ -102,6 +102,10 @@ case "$cmd" in
         exit 0
         ;;
     "api --paginate")
+        if [ "${3:-}" = "--slurp" ]; then
+            cat "$state"
+            exit 0
+        fi
         endpoint="${3:-}"
         num="${endpoint#*/issues/}"
         num="${num%/comments}"
@@ -187,6 +191,10 @@ fi
 if ! grep -qF 'ignore = []' "$cfg"; then
     printf 'stub cargo: --config did not enforce ignore = []\n' >&2
     exit 2
+fi
+if [ -n "${STUB_CARGO_EXIT_CODE:-}" ]; then
+    printf 'stub cargo: simulated tool error\n' >&2
+    exit "$STUB_CARGO_EXIT_CODE"
 fi
 if [ -n "${STUB_CARGO_LOG_ERROR_ONLY:-}" ]; then
     # Valid JSON log error with 0 advisory diagnostics + exit 1 (must fail closed).
@@ -303,4 +311,23 @@ grep -qF '!= "cargo-deny 0.19.0"' "$GATE_WF" || { printf 'FAIL F7h: gate workflo
 grep -qF '!= "cargo-deny 0.19.0"' "$ANDON_WF" || { printf 'FAIL F7h: andon workflow must enforce exact cargo-deny 0.19.0\n' >&2; exit 1; }
 ! grep -qF 'github.event.repository.name' "$ANDON_WF" || { printf 'FAIL F7h: andon workflow must not use schedule-empty github.event.repository.name\n' >&2; exit 1; }
 
-printf 'rust-advisory-gate-test: PASS (F1..F7h + 3-script SHA-256 pins + mutant killed)\n'
+# F7i: cargo deny exit code != 0/1 (e.g. rc=2) fails closed (exit 2 gate, exit 75 andon)
+f7_rc=0
+env -C "$f7_repo" PATH="$f7_bin:$PATH" GITHUB_STEP_SUMMARY="" STUB_CARGO_EXIT_CODE=2 bash "$GATE" --event push --manifest Cargo.toml >/dev/null 2>&1 || f7_rc=$?
+[ "$f7_rc" -eq 2 ] || { printf 'FAIL F7i: gate must exit 2 on cargo deny rc=2, got %d\n' "$f7_rc" >&2; exit 1; }
+
+f7_rc=0
+env -C "$f7_repo" PATH="$f7_bin:$PATH" GITHUB_STEP_SUMMARY="" STUB_CARGO_EXIT_CODE=2 F6_GH_STATE="$f7_state" F6_GH_CALLS="$f7_calls" \
+    bash "$ANDON" --repo demo-stderr --manifest Cargo.toml --gh "$f6_gh" >/dev/null 2>&1 || f7_rc=$?
+[ "$f7_rc" -eq 75 ] || { printf 'FAIL F7i: andon must exit 75 on cargo deny rc=2, got %d\n' "$f7_rc" >&2; exit 1; }
+
+# F7j: --summary CLI flag + merge_group and workflow_dispatch events -> WARN (exit 0) and write table
+f7_warn_sum="$_TEST_TMP/f7-warn-summary.md"
+: > "$f7_warn_sum"
+env -C "$f7_repo" PATH="$f7_bin:$PATH" GITHUB_STEP_SUMMARY="" bash "$GATE" --event merge_group --manifest Cargo.toml --summary "$f7_warn_sum" >/dev/null
+grep -qF '### Rust Advisory Gate (WARN — `merge_group`)' "$f7_warn_sum" || { printf 'FAIL F7j: merge_group --summary missing WARN heading\n' >&2; exit 1; }
+grep -qF '| `RUSTSEC-9999-0007` | `stderr-vuln@0.7.0` |' "$f7_warn_sum" || { printf 'FAIL F7j: merge_group --summary missing advisory row\n' >&2; exit 1; }
+env -C "$f7_repo" PATH="$f7_bin:$PATH" GITHUB_STEP_SUMMARY="" bash "$GATE" --event workflow_dispatch --manifest Cargo.toml --summary "$f7_warn_sum" >/dev/null
+grep -qF '### Rust Advisory Gate (WARN — `workflow_dispatch`)' "$f7_warn_sum" || { printf 'FAIL F7j: workflow_dispatch --summary missing WARN heading\n' >&2; exit 1; }
+
+printf 'rust-advisory-gate-test: PASS (F1..F7j + 3-script SHA-256 pins + mutant killed)\n'

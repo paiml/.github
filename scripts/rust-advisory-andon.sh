@@ -260,8 +260,9 @@ run_andon() {
     tracker_title="ADVISORY ANDON: ${repo} rustsec tracker"
     ensure_andon_label "$gh_cmd"
 
-    if ! issues_json=$("$gh_cmd" issue list --label advisory-andon --state open --search "in:title \"${tracker_title}\"" --limit 100 --json number,title,body); then
-        printf 'COULD-NOT-CHECK: gh issue list failed\n' >&2
+    # Use paginated REST API directly (no search-index lag, no 500-issue cap).
+    if ! issues_json=$("$gh_cmd" api --paginate --slurp "repos/:owner/:repo/issues?labels=advisory-andon&state=open&per_page=100" --jq 'add | map(select(.pull_request == null) | {number, title, body})'); then
+        printf 'COULD-NOT-CHECK: gh api issue list failed\n' >&2
         cleanup_dir "$_this_tmp"
         return "$CANT"
     fi
@@ -353,7 +354,11 @@ printf '%s\n' "$*" >> "$calls"
 cmd="${1:-} ${2:-}"
 case "$cmd" in
     "label list")
-        printf 'advisory-andon\n'
+        if [ -n "${STUB_GH_NO_LABEL:-}" ]; then
+            printf ''
+        else
+            printf 'advisory-andon\n'
+        fi
         exit 0
         ;;
     "label create")
@@ -403,6 +408,13 @@ case "$cmd" in
         exit 0
         ;;
     "api --paginate")
+        if [ "${3:-}" = "--slurp" ]; then
+            if [ -n "${STUB_GH_FAIL_LIST:-}" ]; then
+                exit 1
+            fi
+            cat "$state"
+            exit 0
+        fi
         endpoint="${3:-}"
         num="${endpoint#*/issues/}"
         num="${num%/comments}"
@@ -523,7 +535,13 @@ STUB_EOF
     grep -qF 'cargo update --manifest-path arbiter/Cargo.toml -p multi-ver@0.1.0' <<< "$sub_sec" || { printf 'self-test FAIL: run 10 missing manifest-path + version 0.1.0\n' >&2; exit 1; }
     grep -qF 'cargo update --manifest-path arbiter/Cargo.toml -p multi-ver@0.2.0' <<< "$sub_sec" || { printf 'self-test FAIL: run 10 missing manifest-path + version 0.2.0\n' >&2; exit 1; }
 
-    printf 'rust-advisory-andon.sh --self-test: 10/10 PASS\n'
+    # Run 11: missing advisory-andon label triggers gh label create
+    : > "$calls_file"
+    STUB_GH_STATE="$state_file" STUB_GH_CALLS="$calls_file" STUB_GH_NO_LABEL=1 \
+        ensure_andon_label "$stub_gh"
+    grep -qF 'label create advisory-andon' "$calls_file" || { printf 'self-test FAIL: run 11 did not create missing advisory-andon label\n' >&2; exit 1; }
+
+    printf 'rust-advisory-andon.sh --self-test: 11/11 PASS\n'
 }
 
 if [ "$SELF_TEST" -eq 1 ]; then

@@ -228,6 +228,11 @@ case "${1:-} ${2:-}" in
     mv "$STUB_GH_STATE.tmp" "$STUB_GH_STATE"
     ;;
   "api --paginate")
+    if [ "${3:-}" = "--slurp" ]; then
+      [ -n "${STUB_GH_FAIL:-}" ] && exit 1
+      cat "${STUB_GH_STATE:?}"
+      exit 0
+    fi
     ep="${3:-}"; num="${ep#*/issues/}"; num="${num%/comments}"
     jq -r --argjson n "$num" 'map(select(.number==$n)) | .[0].comments[]?.body // empty' "$STUB_GH_STATE"
     ;;
