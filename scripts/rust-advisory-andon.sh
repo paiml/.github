@@ -134,21 +134,25 @@ extract_advisories() {
     ' "$json_file" | LC_ALL=C sort -u > "$out_file"
 }
 
-# Format advisory list and cargo update remediation commands from a keys file.
+# Format advisory list and exact cargo update remediation commands from a keys file.
 format_advisory_section() {
     local keys_path="$1"
-    local crates
+    local manifest_path="${2:-Cargo.toml}"
+    local specs manifest_flag=""
+    if [ -n "$manifest_path" ] && [ "$manifest_path" != "Cargo.toml" ]; then
+        manifest_flag="--manifest-path ${manifest_path} "
+    fi
     printf '### Advisories\n\n'
     while IFS= read -r key; do
         [ -n "$key" ] || continue
         printf -- '- `%s`\n' "$key"
     done < "$keys_path"
     printf '\n### Remediation commands\n\n```bash\n'
-    crates=$(awk -F'|' 'NF >= 2 { pkg = $2; sub(/@.*$/, "", pkg); if (pkg != "") print pkg }' "$keys_path" | LC_ALL=C sort -u)
-    while IFS= read -r crate_name; do
-        [ -n "$crate_name" ] || continue
-        printf 'cargo update -p %s\n' "$crate_name"
-    done <<< "$crates"
+    specs=$(awk -F'|' 'NF >= 2 && $2 != "" { print $2 }' "$keys_path" | LC_ALL=C sort -u)
+    while IFS= read -r pkg_spec; do
+        [ -n "$pkg_spec" ] || continue
+        printf 'cargo update %s-p %s\n' "$manifest_flag" "$pkg_spec"
+    done <<< "$specs"
     printf '```\n'
 }
 
@@ -212,8 +216,8 @@ run_andon() {
         command -v cargo-deny >/dev/null 2>&1 || { printf 'COULD-NOT-CHECK: cargo-deny not found on PATH\n' >&2; cleanup_dir "$_this_tmp"; return "$CANT"; }
         [ -f "$manifest" ] || { printf 'COULD-NOT-CHECK: manifest not found: %s\n' "$manifest" >&2; cleanup_dir "$_this_tmp"; return "$CANT"; }
         printf '[advisories]\nignore = []\n' > "$empty_cfg"
-        # cargo-deny --format json writes NDJSON diagnostics to stderr; --config belongs to `check`.
-        if cargo deny --manifest-path "$manifest" --locked --format json check --config "$empty_cfg" advisories >"$raw_out" 2>"$raw_json"; then
+        # cargo-deny --format json writes NDJSON diagnostics to stderr; --all-features covers optional deps; --config belongs to `check`.
+        if cargo deny --manifest-path "$manifest" --locked --all-features --format json check --config "$empty_cfg" advisories >"$raw_out" 2>"$raw_json"; then
             rc=0
         else
             rc=$?
@@ -255,7 +259,7 @@ run_andon() {
     tracker_title="ADVISORY ANDON: ${repo} rustsec tracker"
     ensure_andon_label "$gh_cmd"
 
-    if ! issues_json=$("$gh_cmd" issue list --label advisory-andon --state open --limit 500 --json number,title,body); then
+    if ! issues_json=$("$gh_cmd" issue list --label advisory-andon --state open --search "in:title \"${tracker_title}\"" --limit 100 --json number,title,body); then
         printf 'COULD-NOT-CHECK: gh issue list failed\n' >&2
         cleanup_dir "$_this_tmp"
         return "$CANT"
@@ -269,7 +273,7 @@ run_andon() {
     existing_num=$(jq -r --arg t "$tracker_title" 'map(select(.title == $t)) | .[0].number // empty' <<< "$issues_json")
 
     if [ -z "$existing_num" ]; then
-        section=$(format_advisory_section "$adv_keys")
+        section=$(format_advisory_section "$adv_keys" "$manifest")
         body="Rolling RustSec advisory tracker for \`${repo}\` (R357 / FS-1736). It blocks no PR or main build: remediate by bumping affected dependencies in a normal PR."
         if [ -n "$master_ref" ]; then
             body="${body}"$'\n\n'"Part of ${master_ref}"
@@ -312,7 +316,7 @@ run_andon() {
         return 0
     fi
 
-    section=$(format_advisory_section "$new_keys")
+    section=$(format_advisory_section "$new_keys" "$manifest")
     comment_body="New RustSec advisory finding(s) detected on \`${repo}\` default branch:"
     if [ -n "$master_ref" ]; then
         comment_body="${comment_body}"$'\n\n'"Part of ${master_ref}"
@@ -404,6 +408,14 @@ case "$cmd" in
         jq -r --argjson n "$num" 'map(select(.number == $n)) | .[0].comments[]?.body // empty' "$state"
         exit 0
         ;;
+    "api "*)
+        # Without --paginate, simulate GitHub's 100-comment page cap so removing --paginate fails Run 9.
+        endpoint="${2:-}"
+        num="${endpoint#*/issues/}"
+        num="${num%/comments}"
+        jq -r --argjson n "$num" 'map(select(.number == $n)) | .[0].comments[:100][]?.body // empty' "$state"
+        exit 0
+        ;;
     *)
         printf 'stub gh: unexpected command: %s\n' "$*" >&2
         exit 2
@@ -425,7 +437,7 @@ STUB_EOF
     [ "$(jq 'length' "$state_file")" -eq 1 ] || { printf 'self-test FAIL: expected 1 issue after run 1\n' >&2; exit 1; }
     [ "$(jq -r '.[0].title' "$state_file")" = "ADVISORY ANDON: demo-repo rustsec tracker" ] || { printf 'self-test FAIL: wrong tracker title\n' >&2; exit 1; }
     jq -r '.[0].body' "$state_file" | grep -qF "Part of #42" || { printf 'self-test FAIL: missing Part of #42\n' >&2; exit 1; }
-    jq -r '.[0].body' "$state_file" | grep -qF "cargo update -p demo-vuln" || { printf 'self-test FAIL: missing cargo update -p demo-vuln\n' >&2; exit 1; }
+    jq -r '.[0].body' "$state_file" | grep -qF "cargo update -p demo-vuln@0.1.0" || { printf 'self-test FAIL: missing cargo update -p demo-vuln@0.1.0\n' >&2; exit 1; }
 
     # Run 2: same advisory -> ZERO new issues, ZERO duplicate comments
     STUB_GH_STATE="$state_file" STUB_GH_CALLS="$calls_file" \
@@ -439,7 +451,7 @@ STUB_EOF
     [ "$(jq 'length' "$state_file")" -eq 1 ] || { printf 'self-test FAIL: run 3 created new issue instead of commenting\n' >&2; exit 1; }
     [ "$(jq '.[0].comments | length' "$state_file")" -eq 1 ] || { printf 'self-test FAIL: run 3 did not post 1 comment\n' >&2; exit 1; }
     jq -r '.[0].comments[0].body' "$state_file" | grep -qF "RUSTSEC-9999-0002|other-vuln@0.2.0" || { printf 'self-test FAIL: comment missing new advisory\n' >&2; exit 1; }
-    jq -r '.[0].comments[0].body' "$state_file" | grep -qF "cargo update -p other-vuln" || { printf 'self-test FAIL: comment missing cargo update -p other-vuln\n' >&2; exit 1; }
+    jq -r '.[0].comments[0].body' "$state_file" | grep -qF "cargo update -p other-vuln@0.2.0" || { printf 'self-test FAIL: comment missing cargo update -p other-vuln@0.2.0\n' >&2; exit 1; }
     if jq -r '.[0].comments[0].body' "$state_file" | grep -qF "RUSTSEC-9999-0001"; then
         printf 'self-test FAIL: comment duplicated already-tracked advisory\n' >&2
         exit 1
@@ -490,7 +502,8 @@ STUB_EOF
         run_andon "demo-repo" "Cargo.toml" "#42" "$st_dir/missing.jsonl" "" "$stub_gh" >/dev/null 2>&1 || rc=$?
     [ "$rc" -eq "$CANT" ] || { printf 'self-test FAIL: missing advisory-json must exit %d, got %d\n' "$CANT" "$rc" >&2; exit 1; }
 
-    # Run 9: >100 paginated comments deduplication (key present in comment #105 is NOT re-posted)
+    # Run 9: >100 paginated comments deduplication (key present in comment #105 is NOT re-posted; verify --paginate was used)
+    : > "$calls_file"
     local tmp_big="${state_file}.big"
     jq '.[0].comments = ([range(1; 105) | {body: "filler comment"}] + [{body: "- `RUSTSEC-9999-0105|deep-vuln@1.0.5`"}])' "$state_file" > "$tmp_big"
     mv "$tmp_big" "$state_file"
@@ -499,8 +512,17 @@ STUB_EOF
     STUB_GH_STATE="$state_file" STUB_GH_CALLS="$calls_file" \
         run_andon "demo-repo" "Cargo.toml" "#42" "$adv_deep" "" "$stub_gh" >/dev/null
     [ "$(jq '.[0].comments | length' "$state_file")" -eq 105 ] || { printf 'self-test FAIL: run 9 duplicated key present in comment #105\n' >&2; exit 1; }
+    grep -qF 'api --paginate' "$calls_file" || { printf 'self-test FAIL: run 9 did not call gh api --paginate\n' >&2; exit 1; }
 
-    printf 'rust-advisory-andon.sh --self-test: 9/9 PASS\n'
+    # Run 10: non-root manifest emits --manifest-path and exact crate@version remediation command
+    local sub_keys="$st_dir/sub.keys"
+    printf 'RUSTSEC-9999-0010|multi-ver@0.1.0\nRUSTSEC-9999-0010|multi-ver@0.2.0\n' > "$sub_keys"
+    local sub_sec
+    sub_sec=$(format_advisory_section "$sub_keys" "arbiter/Cargo.toml")
+    grep -qF 'cargo update --manifest-path arbiter/Cargo.toml -p multi-ver@0.1.0' <<< "$sub_sec" || { printf 'self-test FAIL: run 10 missing manifest-path + version 0.1.0\n' >&2; exit 1; }
+    grep -qF 'cargo update --manifest-path arbiter/Cargo.toml -p multi-ver@0.2.0' <<< "$sub_sec" || { printf 'self-test FAIL: run 10 missing manifest-path + version 0.2.0\n' >&2; exit 1; }
+
+    printf 'rust-advisory-andon.sh --self-test: 10/10 PASS\n'
 }
 
 if [ "$SELF_TEST" -eq 1 ]; then

@@ -58,16 +58,25 @@ jobs:
           path: .paiml-dot-github
           persist-credentials: false
 
-      - name: Verify shared gate script SHA-256 matches reviewed workflow
+      - name: Verify shared gate, andon, and test script SHA-256 hashes match reviewed workflow
         shell: bash
         run: |
           set -euo pipefail
-          EXPECTED_GATE_SHA256="bdf242544398353d074278955bf4fda70eb738ab2874e60e61b7068287141e24"
-          ACTUAL_GATE_SHA256=$(sha256sum .paiml-dot-github/scripts/rust-advisory-gate.sh | awk '{print $1}')
-          if [ "$ACTUAL_GATE_SHA256" != "$EXPECTED_GATE_SHA256" ]; then
-            printf 'FAIL: rust-advisory-gate.sh SHA-256 mismatch (got %s, want %s)\n' "$ACTUAL_GATE_SHA256" "$EXPECTED_GATE_SHA256" >&2
-            exit 2
-          fi
+          EXPECTED_GATE_SHA256="ace1a5004c5588ebdc05de4a4e4de7f36a333b8694d988475843712d15c381e2"
+          EXPECTED_ANDON_SHA256="f491177f3b73c534dfe01ad6870b834bf83b8f34af23418ab672da6810b5a6a1"
+          EXPECTED_TEST_SHA256="9cea2a5decc059f55ebe89606fcb9d3f71462e71bb7e8d269a7087ba25f04963"
+          for pair in \
+            "rust-advisory-gate.sh:$EXPECTED_GATE_SHA256" \
+            "rust-advisory-andon.sh:$EXPECTED_ANDON_SHA256" \
+            "rust-advisory-gate-test.sh:$EXPECTED_TEST_SHA256"; do
+            name="${pair%%:*}"
+            want="${pair#*:}"
+            got=$(sha256sum ".paiml-dot-github/scripts/$name" | awk '{print $1}')
+            if [ "$got" != "$want" ]; then
+              printf 'FAIL: %s SHA-256 mismatch (got %s, want %s)\n' "$name" "$got" "$want" >&2
+              exit 2
+            fi
+          done
 
       - name: Ensure cargo-deny 0.19.0 is installed
         shell: bash

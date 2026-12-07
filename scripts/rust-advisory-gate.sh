@@ -178,8 +178,8 @@ run_gate() {
         [ -f "$repo_dir/$manifest" ] || { printf 'FAIL: manifest not found: %s\n' "$repo_dir/$manifest" >&2; cleanup_dir "$_this_tmp"; return 2; }
         # Ephemeral empty-ignore config ensures no repo deny.toml can allowlist/hide an advisory ID (R357 §4).
         printf '[advisories]\nignore = []\n' > "$empty_cfg"
-        # cargo-deny --format json writes NDJSON diagnostics to stderr; --config belongs to the `check` subcommand.
-        if cargo deny --manifest-path "$repo_dir/$manifest" --locked --format json check --config "$empty_cfg" advisories >"$raw_out" 2>"$raw_json"; then
+        # cargo-deny --format json writes NDJSON diagnostics to stderr; --all-features covers optional deps; --config belongs to `check`.
+        if cargo deny --manifest-path "$repo_dir/$manifest" --locked --all-features --format json check --config "$empty_cfg" advisories >"$raw_out" 2>"$raw_json"; then
             rc=0
         else
             rc=$?
@@ -249,10 +249,17 @@ run_gate() {
     if git -C "$repo_dir" rev-parse --verify "${head_sha}^2" >/dev/null 2>&1; then
         effective_base=$(git -C "$repo_dir" rev-parse "${head_sha}^1")
     fi
+    case "$manifest" in
+        /*)
+            printf 'FAIL: --manifest must be a repo-relative path, got: %s\n' "$manifest" >&2
+            cleanup_dir "$_this_tmp"
+            return 2
+            ;;
+    esac
     lock_dir=$(dirname "$manifest")
     lock_file=""
     while true; do
-        if [ "$lock_dir" = "." ] || [ -z "$lock_dir" ]; then
+        if [ "$lock_dir" = "." ] || [ "$lock_dir" = "/" ] || [ -z "$lock_dir" ]; then
             if [ -f "$repo_dir/Cargo.lock" ]; then
                 lock_file="Cargo.lock"
             fi
@@ -262,7 +269,10 @@ run_gate() {
             lock_file="$lock_dir/Cargo.lock"
             break
         fi
-        lock_dir=$(dirname "$lock_dir")
+        local next_dir
+        next_dir=$(dirname "$lock_dir")
+        [ "$next_dir" != "$lock_dir" ] || break
+        lock_dir="$next_dir"
     done
     [ -n "$lock_file" ] || { printf 'FAIL: Cargo.lock not found for manifest %s in %s\n' "$manifest" "$repo_dir" >&2; cleanup_dir "$_this_tmp"; return 2; }
 
@@ -392,8 +402,22 @@ run_self_test() {
     run_gate "pull_request" "crates/sub/Cargo.toml" "$base_sha" "$vuln_sha" "$adv" "$repo" >/dev/null 2>&1 || rc=$?
     [ "$rc" -eq 1 ] || { printf 'self-test FAIL: F9 workspace member manifest must resolve root Cargo.lock and exit 1, got %d\n' "$rc" >&2; exit 1; }
 
+    # F10: Absolute --manifest path fails closed (rc=2) without looping
+    rc=0
+    run_gate "pull_request" "/nonexistent/Cargo.toml" "$base_sha" "$vuln_sha" "$adv" "$repo" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 2 ] || { printf 'self-test FAIL: F10 absolute manifest must exit 2, got %d\n' "$rc" >&2; exit 1; }
+
+    # F11: Non-PR WARN writes advisory table to SUMMARY_FILE when explicitly configured
+    local warn_sum="$st_dir/warn-summary.md"
+    : > "$warn_sum"
+    SUMMARY_FILE="$warn_sum"
+    run_gate "push" "Cargo.toml" "" "$vuln_sha" "$adv" "$repo" >/dev/null || { printf 'self-test FAIL: F11 push WARN must exit 0\n' >&2; exit 1; }
+    SUMMARY_FILE=""
+    grep -qF '### Rust Advisory Gate (WARN' "$warn_sum" || { printf 'self-test FAIL: F11 summary missing WARN heading\n' >&2; exit 1; }
+    grep -qF '| `RUSTSEC-9999-0001` | `demo-vuln@0.1.0` |' "$warn_sum" || { printf 'self-test FAIL: F11 summary missing advisory row\n' >&2; exit 1; }
+
     SUMMARY_FILE="$saved_summary"
-    printf 'rust-advisory-gate.sh --self-test: 9/9 PASS\n'
+    printf 'rust-advisory-gate.sh --self-test: 11/11 PASS\n'
 }
 
 if [ "$SELF_TEST" -eq 1 ]; then

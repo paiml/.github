@@ -123,7 +123,7 @@ F6_GH_STATE="$f6_state" F6_GH_CALLS="$f6_calls" \
 [ "$(jq 'length' "$f6_state")" -eq 1 ] || { printf 'FAIL F6: run 1 must create 1 tracker issue\n' >&2; exit 1; }
 [ "$(jq -r '.[0].title' "$f6_state")" = "ADVISORY ANDON: demo-repo rustsec tracker" ] || { printf 'FAIL F6: unexpected tracker title\n' >&2; exit 1; }
 jq -r '.[0].body' "$f6_state" | grep -qF "Part of #42" || { printf 'FAIL F6: tracker body missing Part of #42\n' >&2; exit 1; }
-jq -r '.[0].body' "$f6_state" | grep -qF "cargo update -p demo-vuln" || { printf 'FAIL F6: tracker body missing cargo update -p demo-vuln\n' >&2; exit 1; }
+jq -r '.[0].body' "$f6_state" | grep -qF "cargo update -p demo-vuln@0.1.0" || { printf 'FAIL F6: tracker body missing cargo update -p demo-vuln@0.1.0\n' >&2; exit 1; }
 
 # F6 run 2: same advisory -> ZERO new issues and ZERO duplicate comments
 : > "$f6_calls"
@@ -152,9 +152,16 @@ cat > "$f7_bin/cargo" <<'CARGO_EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 seen_check=0
+seen_all_features=0
 cfg=""
 while [ $# -gt 0 ]; do
     case "$1" in
+        --all-features)
+            if [ "$seen_check" -ne 0 ]; then
+                printf 'stub cargo: --all-features must precede check subcommand\n' >&2
+                exit 2
+            fi
+            seen_all_features=1; shift ;;
         check) seen_check=1; shift ;;
         --config)
             if [ "$seen_check" -ne 1 ]; then
@@ -165,6 +172,10 @@ while [ $# -gt 0 ]; do
         *) shift ;;
     esac
 done
+if [ "$seen_all_features" -ne 1 ]; then
+    printf 'stub cargo: missing --all-features flag\n' >&2
+    exit 2
+fi
 if [ "$seen_check" -ne 1 ]; then
     printf 'stub cargo: missing check subcommand\n' >&2
     exit 2
@@ -275,18 +286,21 @@ f7_rc=0
 env -C "$f7_merge_repo" PATH="$f7_bin:$PATH" bash "$GATE" --event pull_request --base-sha "$f7_m_base0" --head-sha HEAD --manifest Cargo.toml >/dev/null 2>&1 || f7_rc=$?
 [ "$f7_rc" -eq 0 ] || { printf 'FAIL F7g: PR merge commit with stale base0 should WARN (exit 0), got %d\n' "$f7_rc" >&2; exit 1; }
 
-# F7h: Reusable workflow invariants (pinned gate_ref required, SHA-256 script pins, exact cargo-deny 0.19.0, schedule-safe repo)
+# F7h: Reusable workflow invariants (pinned gate_ref required, SHA-256 pins for all 3 scripts, exact cargo-deny 0.19.0, schedule-safe repo)
 REPO_ROOT=$(cd "$HERE/.." && pwd)
 GATE_WF="$REPO_ROOT/.github/workflows/rust-advisory-gate.yml"
 ANDON_WF="$REPO_ROOT/.github/workflows/advisory-andon.yml"
 gate_sha=$(sha256sum "$GATE" | awk '{print $1}')
 andon_sha=$(sha256sum "$ANDON" | awk '{print $1}')
+test_sha=$(sha256sum "$HERE/rust-advisory-gate-test.sh" | awk '{print $1}')
 ! grep -qE '^[[:space:]]*default:[[:space:]]*main[[:space:]]*$' "$GATE_WF" || { printf 'FAIL F7h: gate workflow must not default gate_ref to main\n' >&2; exit 1; }
 ! grep -qE '^[[:space:]]*default:[[:space:]]*main[[:space:]]*$' "$ANDON_WF" || { printf 'FAIL F7h: andon workflow must not default gate_ref to main\n' >&2; exit 1; }
 grep -qF "EXPECTED_GATE_SHA256=\"$gate_sha\"" "$GATE_WF" || { printf 'FAIL F7h: gate workflow SHA-256 pin does not match scripts/rust-advisory-gate.sh (%s)\n' "$gate_sha" >&2; exit 1; }
+grep -qF "EXPECTED_ANDON_SHA256=\"$andon_sha\"" "$GATE_WF" || { printf 'FAIL F7h: gate workflow SHA-256 pin does not match scripts/rust-advisory-andon.sh (%s)\n' "$andon_sha" >&2; exit 1; }
+grep -qF "EXPECTED_TEST_SHA256=\"$test_sha\"" "$GATE_WF" || { printf 'FAIL F7h: gate workflow SHA-256 pin does not match scripts/rust-advisory-gate-test.sh (%s)\n' "$test_sha" >&2; exit 1; }
 grep -qF "EXPECTED_ANDON_SHA256=\"$andon_sha\"" "$ANDON_WF" || { printf 'FAIL F7h: andon workflow SHA-256 pin does not match scripts/rust-advisory-andon.sh (%s)\n' "$andon_sha" >&2; exit 1; }
 grep -qF '!= "cargo-deny 0.19.0"' "$GATE_WF" || { printf 'FAIL F7h: gate workflow must enforce exact cargo-deny 0.19.0\n' >&2; exit 1; }
 grep -qF '!= "cargo-deny 0.19.0"' "$ANDON_WF" || { printf 'FAIL F7h: andon workflow must enforce exact cargo-deny 0.19.0\n' >&2; exit 1; }
 ! grep -qF 'github.event.repository.name' "$ANDON_WF" || { printf 'FAIL F7h: andon workflow must not use schedule-empty github.event.repository.name\n' >&2; exit 1; }
 
-printf 'rust-advisory-gate-test: PASS (F1..F7h + SHA-256 pins + mutant killed)\n'
+printf 'rust-advisory-gate-test: PASS (F1..F7h + 3-script SHA-256 pins + mutant killed)\n'
