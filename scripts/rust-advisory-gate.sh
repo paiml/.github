@@ -114,20 +114,29 @@ extract_advisories() {
         printf 'FAIL: malformed advisory JSON in %s\n' "$json_file" >&2
         return 2
     fi
+    # Fail closed if any advisory diagnostic lacks a non-empty graphs array with Krate name & version.
+    local bad_diag
+    bad_diag=$(jq -rs '
+        map(
+          select(.type == "diagnostic" and .fields.advisory != null)
+          | select(
+              ((.fields.graphs | type) != "array")
+              or ((.fields.graphs | length) == 0)
+              or any(.fields.graphs[]; ((.Krate.name // "") == "") or ((.Krate.version // "") == ""))
+            )
+        ) | length
+    ' "$json_file")
+    if [ "$bad_diag" -gt 0 ]; then
+        printf 'FAIL: %d advisory diagnostic(s) missing graphs/Krate version in %s\n' "$bad_diag" "$json_file" >&2
+        return 2
+    fi
     jq -rs '
         .[]
         | select(.type == "diagnostic" and .fields.advisory != null)
         | .fields as $f
         | ($f.advisory.id // "") as $id
-        | (
-            if ($f.graphs | type) == "array" and ($f.graphs | length) > 0 then
-                $f.graphs[] | "\($id)|\(.Krate.name)@\(.Krate.version)"
-            elif ($f.advisory.package // "") != "" then
-                "\($id)|\($f.advisory.package)@\($f.advisory.version // "unknown")"
-            else
-                empty
-            end
-        )
+        | $f.graphs[]
+        | "\($id)|\(.Krate.name)@\(.Krate.version)"
     ' "$json_file" | LC_ALL=C sort -u > "$out_file"
 }
 
@@ -156,6 +165,11 @@ run_gate() {
     adv_keys="$_this_tmp/advisories.keys"
 
     if [ -n "$adv_json" ]; then
+        if [ ! -f "$adv_json" ] || [ ! -r "$adv_json" ]; then
+            printf 'FAIL: advisory JSON file not found or unreadable: %s\n' "$adv_json" >&2
+            cleanup_dir "$_this_tmp"
+            return 2
+        fi
         cat < "$adv_json" > "$raw_json"
     else
         command -v cargo >/dev/null 2>&1 || { printf 'FAIL: cargo not found on PATH\n' >&2; cleanup_dir "$_this_tmp"; return 2; }
@@ -236,12 +250,21 @@ run_gate() {
         effective_base=$(git -C "$repo_dir" rev-parse "${head_sha}^1")
     fi
     lock_dir=$(dirname "$manifest")
-    if [ "$lock_dir" = "." ]; then
-        lock_file="Cargo.lock"
-    else
-        lock_file="$lock_dir/Cargo.lock"
-    fi
-    [ -f "$repo_dir/$lock_file" ] || { printf 'FAIL: lockfile not found: %s\n' "$repo_dir/$lock_file" >&2; cleanup_dir "$_this_tmp"; return 2; }
+    lock_file=""
+    while true; do
+        if [ "$lock_dir" = "." ] || [ -z "$lock_dir" ]; then
+            if [ -f "$repo_dir/Cargo.lock" ]; then
+                lock_file="Cargo.lock"
+            fi
+            break
+        fi
+        if [ -f "$repo_dir/$lock_dir/Cargo.lock" ]; then
+            lock_file="$lock_dir/Cargo.lock"
+            break
+        fi
+        lock_dir=$(dirname "$lock_dir")
+    done
+    [ -n "$lock_file" ] || { printf 'FAIL: Cargo.lock not found for manifest %s in %s\n' "$manifest" "$repo_dir" >&2; cleanup_dir "$_this_tmp"; return 2; }
 
     base_pairs="$_this_tmp/base.pairs"
     head_pairs="$_this_tmp/head.pairs"
@@ -350,8 +373,27 @@ run_self_test() {
     run_gate "pull_request" "Cargo.toml" "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef" "$vuln_sha" "$adv" "$repo" >/dev/null 2>&1 || rc=$?
     [ "$rc" -eq 2 ] || { printf 'self-test FAIL: F6 invalid base_sha must exit 2, got %d\n' "$rc" >&2; exit 1; }
 
+    # F7: Advisory diagnostic without graphs/Krate version -> fail closed (rc=2), never crate@unknown
+    local nographs="$st_dir/nographs.jsonl"
+    printf '{"type":"diagnostic","fields":{"advisory":{"id":"RUSTSEC-9999-0008","package":"demo-vuln"}}}\n' > "$nographs"
+    rc=0
+    run_gate "pull_request" "Cargo.toml" "$base_sha" "$vuln_sha" "$nographs" "$repo" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 2 ] || { printf 'self-test FAIL: F7 missing graphs must exit 2, got %d\n' "$rc" >&2; exit 1; }
+
+    # F8: Missing --advisory-json file -> fail closed (rc=2), never rc=1
+    rc=0
+    run_gate "pull_request" "Cargo.toml" "$base_sha" "$vuln_sha" "$st_dir/does-not-exist.jsonl" "$repo" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 2 ] || { printf 'self-test FAIL: F8 missing advisory-json must exit 2, got %d\n' "$rc" >&2; exit 1; }
+
+    # F9: Workspace member manifest (crates/sub/Cargo.toml) resolves root Cargo.lock
+    mkdir -p "$repo/crates/sub"
+    printf '[package]\nname = "sub"\nversion = "0.1.0"\n' > "$repo/crates/sub/Cargo.toml"
+    rc=0
+    run_gate "pull_request" "crates/sub/Cargo.toml" "$base_sha" "$vuln_sha" "$adv" "$repo" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 1 ] || { printf 'self-test FAIL: F9 workspace member manifest must resolve root Cargo.lock and exit 1, got %d\n' "$rc" >&2; exit 1; }
+
     SUMMARY_FILE="$saved_summary"
-    printf 'rust-advisory-gate.sh --self-test: 6/6 PASS\n'
+    printf 'rust-advisory-gate.sh --self-test: 9/9 PASS\n'
 }
 
 if [ "$SELF_TEST" -eq 1 ]; then

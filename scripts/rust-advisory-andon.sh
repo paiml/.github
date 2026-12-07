@@ -109,20 +109,28 @@ extract_advisories() {
         printf 'COULD-NOT-CHECK: malformed advisory JSON in %s\n' "$json_file" >&2
         return "$CANT"
     fi
+    local bad_diag
+    bad_diag=$(jq -rs '
+        map(
+          select(.type == "diagnostic" and .fields.advisory != null)
+          | select(
+              ((.fields.graphs | type) != "array")
+              or ((.fields.graphs | length) == 0)
+              or any(.fields.graphs[]; ((.Krate.name // "") == "") or ((.Krate.version // "") == ""))
+            )
+        ) | length
+    ' "$json_file")
+    if [ "$bad_diag" -gt 0 ]; then
+        printf 'COULD-NOT-CHECK: %d advisory diagnostic(s) missing graphs/Krate version in %s\n' "$bad_diag" "$json_file" >&2
+        return "$CANT"
+    fi
     jq -rs '
         .[]
         | select(.type == "diagnostic" and .fields.advisory != null)
         | .fields as $f
         | ($f.advisory.id // "") as $id
-        | (
-            if ($f.graphs | type) == "array" and ($f.graphs | length) > 0 then
-                $f.graphs[] | "\($id)|\(.Krate.name)@\(.Krate.version)"
-            elif ($f.advisory.package // "") != "" then
-                "\($id)|\($f.advisory.package)@\($f.advisory.version // "unknown")"
-            else
-                empty
-            end
-        )
+        | $f.graphs[]
+        | "\($id)|\(.Krate.name)@\(.Krate.version)"
     ' "$json_file" | LC_ALL=C sort -u > "$out_file"
 }
 
@@ -189,6 +197,11 @@ run_andon() {
         [ -f "$keys_in" ] || { printf 'COULD-NOT-CHECK: keys file not found: %s\n' "$keys_in" >&2; cleanup_dir "$_this_tmp"; return "$CANT"; }
         awk 'NF > 0 { print }' "$keys_in" | LC_ALL=C sort -u > "$adv_keys"
     elif [ -n "$adv_json" ]; then
+        if [ ! -f "$adv_json" ] || [ ! -r "$adv_json" ]; then
+            printf 'COULD-NOT-CHECK: advisory JSON file not found or unreadable: %s\n' "$adv_json" >&2
+            cleanup_dir "$_this_tmp"
+            return "$CANT"
+        fi
         cat < "$adv_json" > "$raw_json"
         if ! extract_advisories "$raw_json" "$adv_keys"; then
             cleanup_dir "$_this_tmp"
@@ -242,7 +255,7 @@ run_andon() {
     tracker_title="ADVISORY ANDON: ${repo} rustsec tracker"
     ensure_andon_label "$gh_cmd"
 
-    if ! issues_json=$("$gh_cmd" issue list --label advisory-andon --state open --limit 500 --json number,title,body,comments); then
+    if ! issues_json=$("$gh_cmd" issue list --label advisory-andon --state open --limit 500 --json number,title,body); then
         printf 'COULD-NOT-CHECK: gh issue list failed\n' >&2
         cleanup_dir "$_this_tmp"
         return "$CANT"
@@ -272,11 +285,16 @@ run_andon() {
         return 0
     fi
 
-    existing_text=$(jq -r --arg t "$tracker_title" '
-        map(select(.title == $t)) | .[0]
-        | [(.body // ""), ((.comments // []) | map(.body // "") | join("\n"))]
-        | join("\n")
+    local existing_body comments_text
+    existing_body=$(jq -r --arg t "$tracker_title" '
+        map(select(.title == $t)) | .[0].body // ""
     ' <<< "$issues_json")
+    if ! comments_text=$("$gh_cmd" api --paginate "repos/:owner/:repo/issues/${existing_num}/comments" --jq '.[].body'); then
+        printf 'COULD-NOT-CHECK: gh api --paginate failed for issue #%s comments\n' "$existing_num" >&2
+        cleanup_dir "$_this_tmp"
+        return "$CANT"
+    fi
+    existing_text="${existing_body}"$'\n'"${comments_text}"
 
     : > "$new_keys"
     while IFS= read -r key; do
@@ -379,6 +397,13 @@ case "$cmd" in
         mv "$tmp" "$state"
         exit 0
         ;;
+    "api --paginate")
+        endpoint="${3:-}"
+        num="${endpoint#*/issues/}"
+        num="${num%/comments}"
+        jq -r --argjson n "$num" 'map(select(.number == $n)) | .[0].comments[]?.body // empty' "$state"
+        exit 0
+        ;;
     *)
         printf 'stub gh: unexpected command: %s\n' "$*" >&2
         exit 2
@@ -443,7 +468,39 @@ STUB_EOF
     fi
     [ "$rc" -eq "$CANT" ] || { printf 'self-test FAIL: expected exit %d on gh failure, got %d\n' "$CANT" "$rc" >&2; exit 1; }
 
-    printf 'rust-advisory-andon.sh --self-test: 5/5 PASS\n'
+    # Run 6: normalize_master_issue accepts owner/repo#N and rejects invalid values (exit 75)
+    local norm_ok
+    norm_ok=$(normalize_master_issue "paiml/infra#123")
+    [ "$norm_ok" = "paiml/infra#123" ] || { printf 'self-test FAIL: owner/repo#N normalization failed: %s\n' "$norm_ok" >&2; exit 1; }
+    rc=0
+    normalize_master_issue "not-a-ticket" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq "$CANT" ] || { printf 'self-test FAIL: invalid --master-issue must exit %d, got %d\n' "$CANT" "$rc" >&2; exit 1; }
+
+    # Run 7: missing graphs in diagnostic -> fail closed (exit 75)
+    local adv_nographs="$st_dir/nographs.jsonl"
+    printf '{"type":"diagnostic","fields":{"advisory":{"id":"RUSTSEC-9999-0008","package":"demo-vuln"}}}\n' > "$adv_nographs"
+    rc=0
+    STUB_GH_STATE="$state_file" STUB_GH_CALLS="$calls_file" \
+        run_andon "demo-repo" "Cargo.toml" "#42" "$adv_nographs" "" "$stub_gh" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq "$CANT" ] || { printf 'self-test FAIL: missing graphs must exit %d, got %d\n' "$CANT" "$rc" >&2; exit 1; }
+
+    # Run 8: missing --advisory-json -> fail closed (exit 75), never exit 1
+    rc=0
+    STUB_GH_STATE="$state_file" STUB_GH_CALLS="$calls_file" \
+        run_andon "demo-repo" "Cargo.toml" "#42" "$st_dir/missing.jsonl" "" "$stub_gh" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq "$CANT" ] || { printf 'self-test FAIL: missing advisory-json must exit %d, got %d\n' "$CANT" "$rc" >&2; exit 1; }
+
+    # Run 9: >100 paginated comments deduplication (key present in comment #105 is NOT re-posted)
+    local tmp_big="${state_file}.big"
+    jq '.[0].comments = ([range(1; 105) | {body: "filler comment"}] + [{body: "- `RUSTSEC-9999-0105|deep-vuln@1.0.5`"}])' "$state_file" > "$tmp_big"
+    mv "$tmp_big" "$state_file"
+    local adv_deep="$st_dir/adv_deep.jsonl"
+    printf '{"type":"diagnostic","fields":{"advisory":{"id":"RUSTSEC-9999-0105","package":"deep-vuln"},"graphs":[{"Krate":{"name":"deep-vuln","version":"1.0.5"}}]}}\n' > "$adv_deep"
+    STUB_GH_STATE="$state_file" STUB_GH_CALLS="$calls_file" \
+        run_andon "demo-repo" "Cargo.toml" "#42" "$adv_deep" "" "$stub_gh" >/dev/null
+    [ "$(jq '.[0].comments | length' "$state_file")" -eq 105 ] || { printf 'self-test FAIL: run 9 duplicated key present in comment #105\n' >&2; exit 1; }
+
+    printf 'rust-advisory-andon.sh --self-test: 9/9 PASS\n'
 }
 
 if [ "$SELF_TEST" -eq 1 ]; then

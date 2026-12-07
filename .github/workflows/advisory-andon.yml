@@ -81,17 +81,37 @@ jobs:
           path: .paiml-dot-github
           persist-credentials: false
 
-      - name: Ensure cargo-deny is installed
+      - name: Verify shared andon script SHA-256 matches reviewed workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXPECTED_ANDON_SHA256="50fe58fa6f5520fe43beafb498d2a26466acd167a734a80656ebfae2e9a8009b"
+          ACTUAL_ANDON_SHA256=$(sha256sum .paiml-dot-github/scripts/rust-advisory-andon.sh | awk '{print $1}')
+          if [ "$ACTUAL_ANDON_SHA256" != "$EXPECTED_ANDON_SHA256" ]; then
+            printf 'COULD-NOT-CHECK: rust-advisory-andon.sh SHA-256 mismatch (got %s, want %s)\n' "$ACTUAL_ANDON_SHA256" "$EXPECTED_ANDON_SHA256" >&2
+            exit 75
+          fi
+
+      - name: Ensure cargo-deny 0.19.0 is installed
         shell: bash
         run: |
           set -euo pipefail
           export PATH="$RUNNER_TOOL_CACHE/cargo-home-security/bin:$HOME/.cargo/bin:$PATH"
-          if ! command -v cargo-deny >/dev/null 2>&1; then
-            cargo install cargo-deny --version 0.19.0 --locked --root "$RUNNER_TOOL_CACHE/cargo-home-security"
+          cur_ver=""
+          if cur_ver=$(cargo deny --version 2>/dev/null); then
+            :
+          else
+            cur_ver=""
           fi
-          cargo deny --version
-          echo "$RUNNER_TOOL_CACHE/cargo-home-security/bin" >> "$GITHUB_PATH"
+          if [ "$cur_ver" != "cargo-deny 0.19.0" ]; then
+            cargo install cargo-deny --version 0.19.0 --locked --force --root "$RUNNER_TOOL_CACHE/cargo-home-security"
+          fi
+          ver=$(cargo deny --version)
+          printf '%s\n' "$ver"
+          [ "$ver" = "cargo-deny 0.19.0" ] || { printf 'COULD-NOT-CHECK: expected cargo-deny 0.19.0, got %s\n' "$ver" >&2; exit 75; }
+          # GITHUB_PATH prepends each line, so the last line takes highest precedence.
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TOOL_CACHE/cargo-home-security/bin" >> "$GITHUB_PATH"
 
       - name: Scan default branch and update rolling RustSec tracker
         shell: bash

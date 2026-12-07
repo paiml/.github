@@ -101,6 +101,13 @@ case "$cmd" in
         mv "$tmp" "$state"
         exit 0
         ;;
+    "api --paginate")
+        endpoint="${3:-}"
+        num="${endpoint#*/issues/}"
+        num="${num%/comments}"
+        jq -r --argjson n "$num" 'map(select(.number == $n)) | .[0].comments[]?.body // empty' "$state"
+        exit 0
+        ;;
     *)
         printf 'stub gh: unexpected command: %s\n' "$*" >&2
         exit 2
@@ -197,17 +204,17 @@ f7_head=$(git -C "$f7_repo" rev-parse HEAD)
 
 # F7a: PR mode with stderr diagnostic + Cargo.lock addition -> exit 1 (FAIL)
 f7_rc=0
-env -C "$f7_repo" PATH="$f7_bin:$PATH" bash "$GATE" --event pull_request --base-sha "$f7_base" --head-sha "$f7_head" --manifest Cargo.toml >/dev/null 2>&1 || f7_rc=$?
+env -C "$f7_repo" PATH="$f7_bin:$PATH" GITHUB_STEP_SUMMARY="" bash "$GATE" --event pull_request --base-sha "$f7_base" --head-sha "$f7_head" --manifest Cargo.toml >/dev/null 2>&1 || f7_rc=$?
 [ "$f7_rc" -eq 1 ] || { printf 'FAIL F7a: expected exit 1 from stderr cargo-deny in PR mode, got %d\n' "$f7_rc" >&2; exit 1; }
 
-# F7b: main mode with stderr diagnostic -> exit 0 (WARN)
+# F7b: main mode with stderr diagnostic -> exit 0 (WARN) without polluting caller's GITHUB_STEP_SUMMARY
 f7_rc=0
-env -C "$f7_repo" PATH="$f7_bin:$PATH" bash "$GATE" --event push --manifest Cargo.toml >/dev/null 2>&1 || f7_rc=$?
+env -C "$f7_repo" PATH="$f7_bin:$PATH" GITHUB_STEP_SUMMARY="" bash "$GATE" --event push --manifest Cargo.toml >/dev/null 2>&1 || f7_rc=$?
 [ "$f7_rc" -eq 0 ] || { printf 'FAIL F7b: expected exit 0 from stderr cargo-deny in main mode, got %d\n' "$f7_rc" >&2; exit 1; }
 
 # F7c: PR mode with non-existent base-sha -> exit 2 (fail-closed)
 f7_rc=0
-env -C "$f7_repo" PATH="$f7_bin:$PATH" bash "$GATE" --event pull_request --base-sha 0000000000000000000000000000000000000000 --head-sha "$f7_head" --manifest Cargo.toml >/dev/null 2>&1 || f7_rc=$?
+env -C "$f7_repo" PATH="$f7_bin:$PATH" GITHUB_STEP_SUMMARY="" bash "$GATE" --event pull_request --base-sha 0000000000000000000000000000000000000000 --head-sha "$f7_head" --manifest Cargo.toml >/dev/null 2>&1 || f7_rc=$?
 [ "$f7_rc" -eq 2 ] || { printf 'FAIL F7c: expected exit 2 on missing base-sha, got %d\n' "$f7_rc" >&2; exit 1; }
 
 # F7d: andon live cargo-deny stderr path -> creates tracker issue with stderr-vuln@0.7.0
@@ -215,18 +222,18 @@ f7_state="$_TEST_TMP/f7-issues.json"
 f7_calls="$_TEST_TMP/f7-gh.calls"
 printf '[]\n' > "$f7_state"
 : > "$f7_calls"
-env -C "$f7_repo" PATH="$f7_bin:$PATH" F6_GH_STATE="$f7_state" F6_GH_CALLS="$f7_calls" \
+env -C "$f7_repo" PATH="$f7_bin:$PATH" GITHUB_STEP_SUMMARY="" F6_GH_STATE="$f7_state" F6_GH_CALLS="$f7_calls" \
     bash "$ANDON" --repo demo-stderr --manifest Cargo.toml --master-issue "#99" --gh "$f6_gh" >/dev/null
 [ "$(jq 'length' "$f7_state")" -eq 1 ] || { printf 'FAIL F7d: andon live stderr run did not create tracker issue\n' >&2; exit 1; }
 jq -r '.[0].body' "$f7_state" | grep -qF '`RUSTSEC-9999-0007|stderr-vuln@0.7.0`' || { printf 'FAIL F7d: andon tracker missing stderr-vuln key\n' >&2; exit 1; }
 
 # F7e: exit 1 with valid JSON log error and 0 advisories -> fail closed (exit 2 gate, exit 75 andon)
 f7_rc=0
-env -C "$f7_repo" PATH="$f7_bin:$PATH" STUB_CARGO_LOG_ERROR_ONLY=1 bash "$GATE" --event push --manifest Cargo.toml >/dev/null 2>&1 || f7_rc=$?
+env -C "$f7_repo" PATH="$f7_bin:$PATH" GITHUB_STEP_SUMMARY="" STUB_CARGO_LOG_ERROR_ONLY=1 bash "$GATE" --event push --manifest Cargo.toml >/dev/null 2>&1 || f7_rc=$?
 [ "$f7_rc" -eq 2 ] || { printf 'FAIL F7e: gate must exit 2 on rc=1 with 0 advisories, got %d\n' "$f7_rc" >&2; exit 1; }
 
 f7_rc=0
-env -C "$f7_repo" PATH="$f7_bin:$PATH" STUB_CARGO_LOG_ERROR_ONLY=1 F6_GH_STATE="$f7_state" F6_GH_CALLS="$f7_calls" \
+env -C "$f7_repo" PATH="$f7_bin:$PATH" GITHUB_STEP_SUMMARY="" STUB_CARGO_LOG_ERROR_ONLY=1 F6_GH_STATE="$f7_state" F6_GH_CALLS="$f7_calls" \
     bash "$ANDON" --repo demo-stderr --manifest Cargo.toml --gh "$f6_gh" >/dev/null 2>&1 || f7_rc=$?
 [ "$f7_rc" -eq 75 ] || { printf 'FAIL F7e: andon must exit 75 on rc=1 with 0 advisories, got %d\n' "$f7_rc" >&2; exit 1; }
 
@@ -268,14 +275,18 @@ f7_rc=0
 env -C "$f7_merge_repo" PATH="$f7_bin:$PATH" bash "$GATE" --event pull_request --base-sha "$f7_m_base0" --head-sha HEAD --manifest Cargo.toml >/dev/null 2>&1 || f7_rc=$?
 [ "$f7_rc" -eq 0 ] || { printf 'FAIL F7g: PR merge commit with stale base0 should WARN (exit 0), got %d\n' "$f7_rc" >&2; exit 1; }
 
-# F7h: Reusable workflow invariants (pinned gate_ref required, no default main, CVSS 4.0 cargo-deny, schedule-safe repo)
+# F7h: Reusable workflow invariants (pinned gate_ref required, SHA-256 script pins, exact cargo-deny 0.19.0, schedule-safe repo)
 REPO_ROOT=$(cd "$HERE/.." && pwd)
 GATE_WF="$REPO_ROOT/.github/workflows/rust-advisory-gate.yml"
 ANDON_WF="$REPO_ROOT/.github/workflows/advisory-andon.yml"
+gate_sha=$(sha256sum "$GATE" | awk '{print $1}')
+andon_sha=$(sha256sum "$ANDON" | awk '{print $1}')
 ! grep -qE '^[[:space:]]*default:[[:space:]]*main[[:space:]]*$' "$GATE_WF" || { printf 'FAIL F7h: gate workflow must not default gate_ref to main\n' >&2; exit 1; }
 ! grep -qE '^[[:space:]]*default:[[:space:]]*main[[:space:]]*$' "$ANDON_WF" || { printf 'FAIL F7h: andon workflow must not default gate_ref to main\n' >&2; exit 1; }
-grep -qF 'cargo-deny --version 0.19.0' "$GATE_WF" || { printf 'FAIL F7h: gate workflow must pin cargo-deny 0.19.0\n' >&2; exit 1; }
-grep -qF 'cargo-deny --version 0.19.0' "$ANDON_WF" || { printf 'FAIL F7h: andon workflow must pin cargo-deny 0.19.0\n' >&2; exit 1; }
+grep -qF "EXPECTED_GATE_SHA256=\"$gate_sha\"" "$GATE_WF" || { printf 'FAIL F7h: gate workflow SHA-256 pin does not match scripts/rust-advisory-gate.sh (%s)\n' "$gate_sha" >&2; exit 1; }
+grep -qF "EXPECTED_ANDON_SHA256=\"$andon_sha\"" "$ANDON_WF" || { printf 'FAIL F7h: andon workflow SHA-256 pin does not match scripts/rust-advisory-andon.sh (%s)\n' "$andon_sha" >&2; exit 1; }
+grep -qF '!= "cargo-deny 0.19.0"' "$GATE_WF" || { printf 'FAIL F7h: gate workflow must enforce exact cargo-deny 0.19.0\n' >&2; exit 1; }
+grep -qF '!= "cargo-deny 0.19.0"' "$ANDON_WF" || { printf 'FAIL F7h: andon workflow must enforce exact cargo-deny 0.19.0\n' >&2; exit 1; }
 ! grep -qF 'github.event.repository.name' "$ANDON_WF" || { printf 'FAIL F7h: andon workflow must not use schedule-empty github.event.repository.name\n' >&2; exit 1; }
 
-printf 'rust-advisory-gate-test: PASS (F1..F7h + mutant killed)\n'
+printf 'rust-advisory-gate-test: PASS (F1..F7h + SHA-256 pins + mutant killed)\n'

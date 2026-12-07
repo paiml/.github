@@ -58,17 +58,37 @@ jobs:
           path: .paiml-dot-github
           persist-credentials: false
 
-      - name: Ensure cargo-deny is installed
+      - name: Verify shared gate script SHA-256 matches reviewed workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXPECTED_GATE_SHA256="bdf242544398353d074278955bf4fda70eb738ab2874e60e61b7068287141e24"
+          ACTUAL_GATE_SHA256=$(sha256sum .paiml-dot-github/scripts/rust-advisory-gate.sh | awk '{print $1}')
+          if [ "$ACTUAL_GATE_SHA256" != "$EXPECTED_GATE_SHA256" ]; then
+            printf 'FAIL: rust-advisory-gate.sh SHA-256 mismatch (got %s, want %s)\n' "$ACTUAL_GATE_SHA256" "$EXPECTED_GATE_SHA256" >&2
+            exit 2
+          fi
+
+      - name: Ensure cargo-deny 0.19.0 is installed
         shell: bash
         run: |
           set -euo pipefail
           export PATH="$RUNNER_TOOL_CACHE/cargo-home-security/bin:$HOME/.cargo/bin:$PATH"
-          if ! command -v cargo-deny >/dev/null 2>&1; then
-            cargo install cargo-deny --version 0.19.0 --locked --root "$RUNNER_TOOL_CACHE/cargo-home-security"
+          cur_ver=""
+          if cur_ver=$(cargo deny --version 2>/dev/null); then
+            :
+          else
+            cur_ver=""
           fi
-          cargo deny --version
-          echo "$RUNNER_TOOL_CACHE/cargo-home-security/bin" >> "$GITHUB_PATH"
+          if [ "$cur_ver" != "cargo-deny 0.19.0" ]; then
+            cargo install cargo-deny --version 0.19.0 --locked --force --root "$RUNNER_TOOL_CACHE/cargo-home-security"
+          fi
+          ver=$(cargo deny --version)
+          printf '%s\n' "$ver"
+          [ "$ver" = "cargo-deny 0.19.0" ] || { printf 'FAIL: expected cargo-deny 0.19.0, got %s\n' "$ver" >&2; exit 2; }
+          # GITHUB_PATH prepends each line, so the last line takes highest precedence.
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TOOL_CACHE/cargo-home-security/bin" >> "$GITHUB_PATH"
 
       - name: Run R357 Rust advisory gate (self-test + live)
         shell: bash
@@ -78,7 +98,7 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
-          bash .paiml-dot-github/scripts/rust-advisory-gate-test.sh
+          GITHUB_STEP_SUMMARY="" bash .paiml-dot-github/scripts/rust-advisory-gate-test.sh
           if [ "$GH_EVENT" = "pull_request" ]; then
             bash .paiml-dot-github/scripts/rust-advisory-gate.sh \
               --event pull_request \

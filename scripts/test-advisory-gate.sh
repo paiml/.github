@@ -227,6 +227,10 @@ case "${1:-} ${2:-}" in
     jq --argjson n "$num" --arg b "$body" 'map(if .number==$n then .comments+=[{body:$b}] else . end)' "$STUB_GH_STATE" >"$STUB_GH_STATE.tmp"
     mv "$STUB_GH_STATE.tmp" "$STUB_GH_STATE"
     ;;
+  "api --paginate")
+    ep="${3:-}"; num="${ep#*/issues/}"; num="${num%/comments}"
+    jq -r --argjson n "$num" 'map(select(.number==$n)) | .[0].comments[]?.body // empty' "$STUB_GH_STATE"
+    ;;
 esac
 STUB
 chmod +x "$T/bin/gh"
