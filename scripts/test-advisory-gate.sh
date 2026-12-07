@@ -194,18 +194,48 @@ r=$(e2e pull_request "$d" "$b"); [ "$r" = 1 ] && ok "e2e PR adding the vulnerabl
 rc=0; ( cd "$d" && PATH="/usr/bin:/bin" GITHUB_WORKSPACE="$d" GITHUB_TOKEN=x SOV_ADV_EVENT=pull_request SOV_ADV_PR_BASE="$b" SOV_ADV_DB_REV_INPUT="$REV" bash "$T/step.sh" ) >/dev/null 2>&1 || rc=$?
 [ "$rc" = 75 ] && ok "e2e no cargo-audit on PATH -> 75" || bad "e2e no scanner rc=$rc"
 
-# ---- advisory-andon.yml: one ticket per finding, never a duplicate ---------------------
+# ---- advisory-andon.yml: R357 §2 one rolling tracker per repo, never a duplicate --------
 AWF=.github/workflows/advisory-andon.yml
-awk '/- name: Scan the default branch against the latest advisory-db/{s=1;next} s&&/^      - name:/{exit} s&&/^        run: \|/{r=1;next} r{sub(/^          /,"");print}' "$AWF" >"$T/andon.sh"
-[ -s "$T/andon.sh" ] || { echo "FAIL: could not extract the andon step"; exit 2; }
 grep -Eq '^  (pull_request|merge_group)' "$AWF" && bad "advisory-andon.yml has a PR/merge_group trigger" || ok "advisory-andon.yml is off the PR / merge_group path"
-printf '#!/usr/bin/env bash\necho "$*" >>"%s/gh.calls"\n[ -n "${STUB_GH_FAIL:-}" ] && [ "$1 $2" = "issue list" ] && exit 1\n[ "$1 $2" = "issue list" ] && printf "%%s\\n" "${STUB_OPEN:-}"\nexit 0\n' "$T" >"$T/bin/gh"
+grep -q 'rust-advisory-andon.sh' "$AWF" && ok "advisory-andon.yml delegates to scripts/rust-advisory-andon.sh" || bad "advisory-andon.yml does not invoke scripts/rust-advisory-andon.sh"
+grep -v '^[[:space:]]*#' "$AWF" | grep -Eq -- '(--ignore|--skip|\|\| true)' && bad "advisory-andon.yml uses forbidden --ignore/--skip/|| true" || ok "advisory-andon.yml has zero --ignore/--skip/|| true"
+grep -v '^[[:space:]]*#' scripts/rust-advisory-andon.sh | grep -Eq -- '(--ignore|--skip|\|\| true)' && bad "rust-advisory-andon.sh uses forbidden --ignore/--skip/|| true" || ok "rust-advisory-andon.sh has zero --ignore/--skip/|| true"
+cat >"$T/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >>"${STUB_GH_CALLS:?}"
+case "${1:-} ${2:-}" in
+  "label list") printf 'advisory-andon\n' ;;
+  "label create") ;;
+  "issue list")
+    [ -n "${STUB_GH_FAIL:-}" ] && exit 1
+    cat "${STUB_GH_STATE:?}"
+    ;;
+  "issue create")
+    shift 2; title=""; body=""
+    while [ $# -gt 0 ]; do
+      case "$1" in --title) title=$2; shift 2 ;; --body) body=$2; shift 2 ;; --label) shift 2 ;; *) shift ;; esac
+    done
+    jq --arg t "$title" --arg b "$body" '. + [{number:(length+1),title:$t,body:$b,comments:[]}]' "$STUB_GH_STATE" >"$STUB_GH_STATE.tmp"
+    mv "$STUB_GH_STATE.tmp" "$STUB_GH_STATE"
+    ;;
+  "issue comment")
+    num=$3; shift 3; body=""
+    while [ $# -gt 0 ]; do
+      case "$1" in --body) body=$2; shift 2 ;; *) shift ;; esac
+    done
+    jq --argjson n "$num" --arg b "$body" 'map(if .number==$n then .comments+=[{body:$b}] else . end)' "$STUB_GH_STATE" >"$STUB_GH_STATE.tmp"
+    mv "$STUB_GH_STATE.tmp" "$STUB_GH_STATE"
+    ;;
+esac
+STUB
 chmod +x "$T/bin/gh"
 printf 'RUSTSEC-2026-0459|libsqlite3-sys@0.30.1\nRUSTSEC-2019-0009|smallvec@0.6.9\n' >"$T/keys"
-an() { : >"$T/gh.calls"; local rc=0; ( SOV_ADV_LIB=1 GH="$T/bin/gh"; export STUB_OPEN="$1" STUB_GH_FAIL="${2:-}"; . "$T/andon.sh"; andon_emit "$T/keys" ) >/dev/null 2>&1 || rc=$?; echo "$rc"; }
-r=$(an ""); [ "$r" = 0 ] && [ "$(grep -c 'issue create' "$T/gh.calls")" = 2 ] && ok "andon: two new findings -> two issues" || bad "andon new findings rc=$r"
-r=$(an "ADVISORY ANDON: RUSTSEC-2026-0459|libsqlite3-sys@0.30.1"); [ "$r" = 0 ] && [ "$(grep -c 'issue create' "$T/gh.calls")" = 1 ] && ok "andon: an open issue is not duplicated" || bad "andon dedupe rc=$r"
-r=$(an "" 1); [ "$r" = 75 ] && ! grep -q 'issue create' "$T/gh.calls" && ok "andon: issue list failure -> 75, nothing created" || bad "andon list failure rc=$r"
+printf '[]\n' >"$T/andon-state.json"
+an() { : >"$T/gh.calls"; local rc=0; STUB_GH_STATE="$T/andon-state.json" STUB_GH_CALLS="$T/gh.calls" STUB_GH_FAIL="${1:-}" bash scripts/rust-advisory-andon.sh --repo demo --keys-file "$T/keys" --gh "$T/bin/gh" >/dev/null 2>&1 || rc=$?; echo "$rc"; }
+r=$(an ""); [ "$r" = 0 ] && [ "$(grep -c 'issue create' "$T/gh.calls")" = 1 ] && ok "andon: two new findings -> one rolling tracker issue" || bad "andon new findings rc=$r"
+r=$(an ""); [ "$r" = 0 ] && [ "$(grep -c 'issue create' "$T/gh.calls")" = 0 ] && [ "$(grep -c 'issue comment' "$T/gh.calls")" = 0 ] && ok "andon: open rolling tracker is not duplicated" || bad "andon dedupe rc=$r"
+r=$(an 1); [ "$r" = 75 ] && ! grep -q 'issue create' "$T/gh.calls" && ok "andon: issue list failure -> 75, nothing created" || bad "andon list failure rc=$r"
 
 echo "advisory gate falsifier: $oks ok, $fails failed$([ -n "${ADV_REAL_DB:-}" ] && echo " (REAL cargo-audit, advisory-db $REV)")"
 [ "$fails" = 0 ]

@@ -1,0 +1,407 @@
+#!/usr/bin/env bash
+# rust-advisory-andon.sh: R357 §2 / FS-1736 rolling RustSec advisory tracker.
+#
+# Policy (R357 §2):
+#   - Scans the default branch with `cargo deny --manifest-path <manifest> --locked --format json check advisories`
+#     with ZERO advisory-id ignores, ZERO --skip, and ZERO `|| true`.
+#   - Opens ONE rolling tracker issue per repo titled:
+#       ADVISORY ANDON: <repo> rustsec tracker
+#     labelled `advisory-andon` and linking `Part of #<master>` when --master-issue is set.
+#     ZERO bare per-advisory tickets are ever created.
+#   - When new (RUSTSEC-id|crate@version) keys appear that are not yet recorded in the open
+#     tracker issue body or comments, posts ONE deduplicated comment listing the new advisories
+#     and exact `cargo update -p <crate>` remediation commands.
+#   - Fails closed (exit 75) on missing tools, malformed JSON, or GitHub API failures.
+#
+# Usage:
+#   rust-advisory-andon.sh --repo <repo> [--manifest Cargo.toml] [--master-issue <#N|N>] \
+#     [--advisory-json FILE] [--keys-file FILE] [--gh BIN]
+#   rust-advisory-andon.sh --self-test
+set -euo pipefail
+
+CANT=75
+REPO_NAME="${GITHUB_REPOSITORY:-}"
+MANIFEST="Cargo.toml"
+MASTER_ISSUE=""
+ADVISORY_JSON=""
+KEYS_FILE=""
+GH_BIN="${GH:-gh}"
+SELF_TEST=0
+_TMP_DIR=""
+_SELFTEST_DIR=""
+
+usage() {
+    printf 'usage: %s --repo <repo> [--manifest Cargo.toml] [--master-issue <#N|N>] [--advisory-json FILE] [--keys-file FILE] [--gh BIN]\n' "$0" >&2
+    exit "$CANT"
+}
+
+cleanup() {
+    case "${_TMP_DIR:-}" in
+        /tmp/rust-adv-andon.*) rm -rf "${_TMP_DIR:?}" ;;
+    esac
+    case "${_SELFTEST_DIR:-}" in
+        /tmp/rust-adv-andon.selftest.*) rm -rf "${_SELFTEST_DIR:?}" ;;
+    esac
+}
+trap cleanup EXIT
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --self-test) SELF_TEST=1; shift ;;
+        --repo)
+            [ $# -ge 2 ] && [ -n "${2:-}" ] || usage
+            REPO_NAME="$2"; shift 2 ;;
+        --manifest)
+            [ $# -ge 2 ] && [ -n "${2:-}" ] || usage
+            MANIFEST="$2"; shift 2 ;;
+        --master-issue)
+            [ $# -ge 2 ] || usage
+            MASTER_ISSUE="$2"; shift 2 ;;
+        --advisory-json)
+            [ $# -ge 2 ] && [ -n "${2:-}" ] || usage
+            ADVISORY_JSON="$2"; shift 2 ;;
+        --keys-file)
+            [ $# -ge 2 ] && [ -n "${2:-}" ] || usage
+            KEYS_FILE="$2"; shift 2 ;;
+        --gh)
+            [ $# -ge 2 ] && [ -n "${2:-}" ] || usage
+            GH_BIN="$2"; shift 2 ;;
+        *) usage ;;
+    esac
+done
+
+# Normalize master_issue to "#<N>" or "<owner>/<repo>#<N>". Empty string stays empty.
+normalize_master_issue() {
+    local raw="$1"
+    if [ -z "$raw" ]; then
+        printf ''
+        return 0
+    fi
+    if [[ "$raw" =~ ^[0-9]+$ ]]; then
+        printf '#%s' "$raw"
+        return 0
+    fi
+    if [[ "$raw" =~ ^#[0-9]+$ ]]; then
+        printf '%s' "$raw"
+        return 0
+    fi
+    if [[ "$raw" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+$ ]]; then
+        printf '%s' "$raw"
+        return 0
+    fi
+    printf 'COULD-NOT-CHECK: invalid --master-issue value: %s\n' "$raw" >&2
+    return "$CANT"
+}
+
+# Parse cargo-deny NDJSON advisory stream into sorted unique "RUSTSEC-ID|crate@version" lines.
+extract_advisories() {
+    local json_file="$1"
+    local out_file="$2"
+    if [ ! -f "$json_file" ]; then
+        printf 'COULD-NOT-CHECK: advisory JSON file not found: %s\n' "$json_file" >&2
+        return "$CANT"
+    fi
+    if ! jq -s 'type == "array"' "$json_file" >/dev/null 2>&1; then
+        printf 'COULD-NOT-CHECK: malformed advisory JSON in %s\n' "$json_file" >&2
+        return "$CANT"
+    fi
+    jq -rs '
+        .[]
+        | select(.type == "diagnostic" and .fields.advisory != null)
+        | .fields as $f
+        | ($f.advisory.id // "") as $id
+        | (
+            if ($f.graphs | type) == "array" and ($f.graphs | length) > 0 then
+                $f.graphs[] | "\($id)|\(.Krate.name)@\(.Krate.version)"
+            elif ($f.advisory.package // "") != "" then
+                "\($id)|\($f.advisory.package)@\($f.advisory.version // "unknown")"
+            else
+                empty
+            end
+        )
+    ' "$json_file" | LC_ALL=C sort -u > "$out_file"
+}
+
+# Format advisory list and cargo update remediation commands from a keys file.
+format_advisory_section() {
+    local keys_path="$1"
+    local crates
+    printf '### Advisories\n\n'
+    while IFS= read -r key; do
+        [ -n "$key" ] || continue
+        printf -- '- `%s`\n' "$key"
+    done < "$keys_path"
+    printf '\n### Remediation commands\n\n```bash\n'
+    crates=$(awk -F'|' 'NF >= 2 { pkg = $2; sub(/@.*$/, "", pkg); if (pkg != "") print pkg }' "$keys_path" | LC_ALL=C sort -u)
+    while IFS= read -r crate_name; do
+        [ -n "$crate_name" ] || continue
+        printf 'cargo update -p %s\n' "$crate_name"
+    done <<< "$crates"
+    printf '```\n'
+}
+
+ensure_andon_label() {
+    local gh_cmd="$1"
+    local labels=""
+    if labels=$("$gh_cmd" label list --search advisory-andon --json name --jq '.[].name' 2>/dev/null); then
+        if grep -qxF -- "advisory-andon" <<< "$labels"; then
+            return 0
+        fi
+    fi
+    if ! "$gh_cmd" label create advisory-andon --color B60205 --description "R357 RustSec advisory tracker" >/dev/null 2>&1; then
+        # Label may already exist (race) or stub gh; issue list below enforces auth/connectivity.
+        return 0
+    fi
+}
+
+run_andon() {
+    local repo="$1"
+    local manifest="$2"
+    local master_raw="$3"
+    local adv_json="$4"
+    local keys_in="$5"
+    local gh_cmd="$6"
+    local master_ref="" tracker_title raw_json raw_err adv_keys new_keys
+    local total_adv new_count rc=0 issues_json existing_num existing_text
+    local body comment_body section key
+
+    if [ -z "$repo" ]; then
+        printf 'COULD-NOT-CHECK: --repo is required (or set GITHUB_REPOSITORY)\n' >&2
+        return "$CANT"
+    fi
+    command -v jq >/dev/null 2>&1 || { printf 'COULD-NOT-CHECK: jq not found on PATH\n' >&2; return "$CANT"; }
+    master_ref=$(normalize_master_issue "$master_raw") || return "$CANT"
+
+    _TMP_DIR=$(mktemp -d /tmp/rust-adv-andon.XXXXXX)
+    raw_json="$_TMP_DIR/deny.jsonl"
+    raw_err="$_TMP_DIR/deny.err"
+    adv_keys="$_TMP_DIR/advisories.keys"
+    new_keys="$_TMP_DIR/new.keys"
+
+    if [ -n "$keys_in" ]; then
+        [ -f "$keys_in" ] || { printf 'COULD-NOT-CHECK: keys file not found: %s\n' "$keys_in" >&2; return "$CANT"; }
+        awk 'NF > 0 { print }' "$keys_in" | LC_ALL=C sort -u > "$adv_keys"
+    elif [ -n "$adv_json" ]; then
+        cat < "$adv_json" > "$raw_json"
+        extract_advisories "$raw_json" "$adv_keys" || return "$CANT"
+    else
+        command -v cargo >/dev/null 2>&1 || { printf 'COULD-NOT-CHECK: cargo not found on PATH\n' >&2; return "$CANT"; }
+        [ -f "$manifest" ] || { printf 'COULD-NOT-CHECK: manifest not found: %s\n' "$manifest" >&2; return "$CANT"; }
+        if cargo deny --manifest-path "$manifest" --locked --format json check advisories >"$raw_json" 2>"$raw_err"; then
+            rc=0
+        else
+            rc=$?
+        fi
+        case "$rc" in
+            0|1) ;;
+            *)
+                printf 'COULD-NOT-CHECK: cargo deny exited %d\n' "$rc" >&2
+                cat "$raw_err" >&2
+                return "$CANT"
+                ;;
+        esac
+        if [ "$rc" -eq 1 ] && [ ! -s "$raw_json" ]; then
+            printf 'COULD-NOT-CHECK: cargo deny exited 1 with empty JSON output\n' >&2
+            cat "$raw_err" >&2
+            return "$CANT"
+        fi
+        extract_advisories "$raw_json" "$adv_keys" || return "$CANT"
+    fi
+
+    total_adv=$(wc -l < "$adv_keys" | tr -d ' ')
+    printf 'findings on the default branch (%s): %s\n' "$repo" "$total_adv"
+    if [ "$total_adv" -eq 0 ]; then
+        return 0
+    fi
+
+    tracker_title="ADVISORY ANDON: ${repo} rustsec tracker"
+    ensure_andon_label "$gh_cmd"
+
+    if ! issues_json=$("$gh_cmd" issue list --label advisory-andon --state open --limit 500 --json number,title,body,comments); then
+        printf 'COULD-NOT-CHECK: gh issue list failed\n' >&2
+        return "$CANT"
+    fi
+    if ! jq -e 'type == "array"' <<< "$issues_json" >/dev/null 2>&1; then
+        printf 'COULD-NOT-CHECK: gh issue list returned non-array JSON\n' >&2
+        return "$CANT"
+    fi
+
+    existing_num=$(jq -r --arg t "$tracker_title" 'map(select(.title == $t)) | .[0].number // empty' <<< "$issues_json")
+
+    if [ -z "$existing_num" ]; then
+        section=$(format_advisory_section "$adv_keys")
+        body="Rolling RustSec advisory tracker for \`${repo}\` (R357 / FS-1736). It blocks no PR or main build: remediate by bumping affected dependencies in a normal PR."
+        if [ -n "$master_ref" ]; then
+            body="${body}"$'\n\n'"Part of ${master_ref}"
+        fi
+        body="${body}"$'\n\n'"${section}"
+        if ! "$gh_cmd" issue create --label advisory-andon --title "$tracker_title" --body "$body" >/dev/null; then
+            printf 'COULD-NOT-CHECK: gh issue create failed for %s\n' "$tracker_title" >&2
+            return "$CANT"
+        fi
+        printf 'andon tracker opened: %s (%s advisories)\n' "$tracker_title" "$total_adv"
+        return 0
+    fi
+
+    existing_text=$(jq -r --arg t "$tracker_title" '
+        map(select(.title == $t)) | .[0]
+        | [(.body // ""), ((.comments // []) | map(.body // "") | join("\n"))]
+        | join("\n")
+    ' <<< "$issues_json")
+
+    : > "$new_keys"
+    while IFS= read -r key; do
+        [ -n "$key" ] || continue
+        if ! grep -qF -- "$key" <<< "$existing_text"; then
+            printf '%s\n' "$key" >> "$new_keys"
+        fi
+    done < "$adv_keys"
+
+    new_count=$(wc -l < "$new_keys" | tr -d ' ')
+    if [ "$new_count" -eq 0 ]; then
+        printf 'andon tracker #%s already up to date (0 new advisories)\n' "$existing_num"
+        return 0
+    fi
+
+    section=$(format_advisory_section "$new_keys")
+    comment_body="New RustSec advisory finding(s) detected on \`${repo}\` default branch:"
+    if [ -n "$master_ref" ]; then
+        comment_body="${comment_body}"$'\n\n'"Part of ${master_ref}"
+    fi
+    comment_body="${comment_body}"$'\n\n'"${section}"
+
+    if ! "$gh_cmd" issue comment "$existing_num" --body "$comment_body" >/dev/null; then
+        printf 'COULD-NOT-CHECK: gh issue comment failed for #%s\n' "$existing_num" >&2
+        return "$CANT"
+    fi
+    printf 'andon tracker #%s updated (%s new advisories)\n' "$existing_num" "$new_count"
+    return 0
+}
+
+run_self_test() {
+    local st_dir state_file calls_file stub_gh adv1 adv2 rc=0
+    st_dir=$(mktemp -d /tmp/rust-adv-andon.selftest.XXXXXX)
+    _SELFTEST_DIR="$st_dir"
+    state_file="$st_dir/issues.json"
+    calls_file="$st_dir/gh.calls"
+    stub_gh="$st_dir/gh"
+    printf '[]\n' > "$state_file"
+    : > "$calls_file"
+
+    cat > "$stub_gh" <<'STUB_EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+state="${STUB_GH_STATE:?}"
+calls="${STUB_GH_CALLS:?}"
+printf '%s\n' "$*" >> "$calls"
+cmd="${1:-} ${2:-}"
+case "$cmd" in
+    "label list")
+        printf 'advisory-andon\n'
+        exit 0
+        ;;
+    "label create")
+        exit 0
+        ;;
+    "issue list")
+        if [ -n "${STUB_GH_FAIL_LIST:-}" ]; then
+            exit 1
+        fi
+        cat "$state"
+        exit 0
+        ;;
+    "issue create")
+        shift 2
+        title=""
+        body=""
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --title) title="$2"; shift 2 ;;
+                --body) body="$2"; shift 2 ;;
+                --label) shift 2 ;;
+                *) shift ;;
+            esac
+        done
+        next_num=$(jq 'length + 1' "$state")
+        tmp="${state}.tmp"
+        jq --argjson n "$next_num" --arg t "$title" --arg b "$body" \
+            '. + [{number: $n, title: $t, body: $b, comments: []}]' "$state" > "$tmp"
+        mv "$tmp" "$state"
+        printf 'https://github.com/paiml/demo/issues/%s\n' "$next_num"
+        exit 0
+        ;;
+    "issue comment")
+        num="$3"
+        shift 3
+        body=""
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --body) body="$2"; shift 2 ;;
+                *) shift ;;
+            esac
+        done
+        tmp="${state}.tmp"
+        jq --argjson n "$num" --arg b "$body" \
+            'map(if .number == $n then .comments += [{body: $b}] else . end)' "$state" > "$tmp"
+        mv "$tmp" "$state"
+        exit 0
+        ;;
+    *)
+        printf 'stub gh: unexpected command: %s\n' "$*" >&2
+        exit 2
+        ;;
+esac
+STUB_EOF
+    chmod +x "$stub_gh"
+
+    adv1="$st_dir/adv1.jsonl"
+    printf '{"type":"diagnostic","fields":{"advisory":{"id":"RUSTSEC-9999-0001","package":"demo-vuln"},"graphs":[{"Krate":{"name":"demo-vuln","version":"0.1.0"}}]}}\n' > "$adv1"
+
+    adv2="$st_dir/adv2.jsonl"
+    cat "$adv1" > "$adv2"
+    printf '{"type":"diagnostic","fields":{"advisory":{"id":"RUSTSEC-9999-0002","package":"other-vuln"},"graphs":[{"Krate":{"name":"other-vuln","version":"0.2.0"}}]}}\n' >> "$adv2"
+
+    # Run 1: creates ONE rolling tracker issue referencing Part of #42 and cargo update -p demo-vuln
+    STUB_GH_STATE="$state_file" STUB_GH_CALLS="$calls_file" \
+        run_andon "demo-repo" "Cargo.toml" "#42" "$adv1" "" "$stub_gh" >/dev/null
+    [ "$(jq 'length' "$state_file")" -eq 1 ] || { printf 'self-test FAIL: expected 1 issue after run 1\n' >&2; exit 1; }
+    [ "$(jq -r '.[0].title' "$state_file")" = "ADVISORY ANDON: demo-repo rustsec tracker" ] || { printf 'self-test FAIL: wrong tracker title\n' >&2; exit 1; }
+    jq -r '.[0].body' "$state_file" | grep -qF "Part of #42" || { printf 'self-test FAIL: missing Part of #42\n' >&2; exit 1; }
+    jq -r '.[0].body' "$state_file" | grep -qF "cargo update -p demo-vuln" || { printf 'self-test FAIL: missing cargo update -p demo-vuln\n' >&2; exit 1; }
+
+    # Run 2: same advisory -> ZERO new issues, ZERO duplicate comments
+    STUB_GH_STATE="$state_file" STUB_GH_CALLS="$calls_file" \
+        run_andon "demo-repo" "Cargo.toml" "#42" "$adv1" "" "$stub_gh" >/dev/null
+    [ "$(jq 'length' "$state_file")" -eq 1 ] || { printf 'self-test FAIL: run 2 created duplicate issue\n' >&2; exit 1; }
+    [ "$(jq '.[0].comments | length' "$state_file")" -eq 0 ] || { printf 'self-test FAIL: run 2 posted duplicate comment\n' >&2; exit 1; }
+
+    # Run 3: new advisory appears -> ZERO new issues, ONE deduplicated comment naming ONLY the new advisory
+    STUB_GH_STATE="$state_file" STUB_GH_CALLS="$calls_file" \
+        run_andon "demo-repo" "Cargo.toml" "#42" "$adv2" "" "$stub_gh" >/dev/null
+    [ "$(jq 'length' "$state_file")" -eq 1 ] || { printf 'self-test FAIL: run 3 created new issue instead of commenting\n' >&2; exit 1; }
+    [ "$(jq '.[0].comments | length' "$state_file")" -eq 1 ] || { printf 'self-test FAIL: run 3 did not post 1 comment\n' >&2; exit 1; }
+    jq -r '.[0].comments[0].body' "$state_file" | grep -qF "RUSTSEC-9999-0002|other-vuln@0.2.0" || { printf 'self-test FAIL: comment missing new advisory\n' >&2; exit 1; }
+    jq -r '.[0].comments[0].body' "$state_file" | grep -qF "cargo update -p other-vuln" || { printf 'self-test FAIL: comment missing cargo update -p other-vuln\n' >&2; exit 1; }
+    if jq -r '.[0].comments[0].body' "$state_file" | grep -qF "RUSTSEC-9999-0001"; then
+        printf 'self-test FAIL: comment duplicated already-tracked advisory\n' >&2
+        exit 1
+    fi
+
+    # Run 4: gh issue list failure -> fail closed (exit 75), no issue created
+    if STUB_GH_STATE="$state_file" STUB_GH_CALLS="$calls_file" STUB_GH_FAIL_LIST=1 \
+        run_andon "demo-repo" "Cargo.toml" "#42" "$adv1" "" "$stub_gh" >/dev/null 2>&1; then
+        rc=0
+    else
+        rc=$?
+    fi
+    [ "$rc" -eq "$CANT" ] || { printf 'self-test FAIL: expected exit %d on gh failure, got %d\n' "$CANT" "$rc" >&2; exit 1; }
+
+    printf 'rust-advisory-andon.sh --self-test: 4/4 PASS\n'
+}
+
+if [ "$SELF_TEST" -eq 1 ]; then
+    run_self_test
+    exit 0
+fi
+
+run_andon "$REPO_NAME" "$MANIFEST" "$MASTER_ISSUE" "$ADVISORY_JSON" "$KEYS_FILE" "$GH_BIN"
