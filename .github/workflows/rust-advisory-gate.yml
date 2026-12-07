@@ -1,0 +1,64 @@
+name: Rust Advisory Gate (R357)
+
+# R357 / FS-1736: Single shared reusable Rust advisory gate for all PAIML Rust repos.
+# - WARN (exit 0) on main (push), merge_group, workflow_dispatch, and PRs whose Cargo.lock
+#   diff adds no affected crate@version.
+# - FAIL (exit 1) ONLY when the PR's own Cargo.lock diff adds or bumps into an affected version.
+# - Zero advisory-id allowlists, zero --skip, zero `|| true`. Fails closed on tool/JSON errors.
+
+on:
+  workflow_call:
+    inputs:
+      manifest_path:
+        description: Path to Cargo.toml (default Cargo.toml; e.g. arbiter/Cargo.toml for infra)
+        required: false
+        default: Cargo.toml
+        type: string
+      runs_on:
+        description: JSON array of runner labels
+        required: false
+        default: '["self-hosted","clean-room"]'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    name: rust-advisory-gate
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: 15
+    steps:
+      - name: Checkout target repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout shared gate script (paiml/.github)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: paiml/.github
+          path: .paiml-dot-github
+          persist-credentials: false
+
+      - name: Run R357 Rust advisory gate (self-test + live)
+        shell: bash
+        env:
+          MANIFEST_PATH: ${{ inputs.manifest_path }}
+          GH_EVENT: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          bash .paiml-dot-github/scripts/rust-advisory-gate-test.sh
+          if [ "$GH_EVENT" = "pull_request" ]; then
+            bash .paiml-dot-github/scripts/rust-advisory-gate.sh \
+              --event pull_request \
+              --manifest "$MANIFEST_PATH" \
+              --base-sha "$PR_BASE_SHA" \
+              --head-sha HEAD
+          else
+            bash .paiml-dot-github/scripts/rust-advisory-gate.sh \
+              --event "$GH_EVENT" \
+              --manifest "$MANIFEST_PATH"
+          fi

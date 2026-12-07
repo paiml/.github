@@ -1,0 +1,321 @@
+#!/usr/bin/env bash
+# rust-advisory-gate.sh: R357 / FS-1736 shared Rust advisory gate.
+#
+# Policy (R357):
+#   - Runs `cargo deny --manifest-path <manifest> --locked --format json check advisories`
+#     with ZERO advisory-id ignores, ZERO --skip, and ZERO `|| true`.
+#   - On push (main), merge_group, or workflow_dispatch: WARN on advisories (exit 0).
+#   - On pull_request: FAIL (exit 1) ONLY when the PR's own Cargo.lock diff adds or
+#     bumps into an affected (crate, version). Otherwise WARN (exit 0).
+#   - Fails closed (exit 2) on missing tools, invalid JSON, or unreadable Cargo.lock.
+#
+# Usage:
+#   rust-advisory-gate.sh --event <push|merge_group|pull_request|workflow_dispatch> \
+#     [--manifest Cargo.toml] [--base-sha SHA] [--head-sha SHA] \
+#     [--advisory-json FILE] [--summary FILE]
+#   rust-advisory-gate.sh --self-test
+#
+# mutation: s/pr_introduced=$((pr_introduced + 1))/pr_introduced=$((pr_introduced + 0))/ -> lets PR adding vulnerable crate pass
+set -euo pipefail
+
+EVENT=""
+MANIFEST="Cargo.toml"
+BASE_SHA=""
+HEAD_SHA="HEAD"
+ADVISORY_JSON=""
+SUMMARY_FILE="${GITHUB_STEP_SUMMARY:-}"
+SELF_TEST=0
+_TMP_DIR=""
+_SELFTEST_DIR=""
+
+usage() {
+    printf 'usage: %s --event <push|merge_group|pull_request|workflow_dispatch> [--manifest Cargo.toml] [--base-sha SHA] [--head-sha SHA] [--advisory-json FILE]\n' "$0" >&2
+    exit 2
+}
+
+cleanup() {
+    case "${_TMP_DIR:-}" in
+        /tmp/rust-adv-gate.*) rm -rf "${_TMP_DIR:?}" ;;
+    esac
+    case "${_SELFTEST_DIR:-}" in
+        /tmp/rust-adv-gate.selftest.*) rm -rf "${_SELFTEST_DIR:?}" ;;
+    esac
+}
+trap cleanup EXIT
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --self-test) SELF_TEST=1; shift ;;
+        --event)
+            [ $# -ge 2 ] && [ -n "${2:-}" ] || usage
+            EVENT="$2"; shift 2 ;;
+        --manifest)
+            [ $# -ge 2 ] && [ -n "${2:-}" ] || usage
+            MANIFEST="$2"; shift 2 ;;
+        --base-sha)
+            [ $# -ge 2 ] && [ -n "${2:-}" ] || usage
+            BASE_SHA="$2"; shift 2 ;;
+        --head-sha)
+            [ $# -ge 2 ] && [ -n "${2:-}" ] || usage
+            HEAD_SHA="$2"; shift 2 ;;
+        --advisory-json)
+            [ $# -ge 2 ] && [ -n "${2:-}" ] || usage
+            ADVISORY_JSON="$2"; shift 2 ;;
+        --summary)
+            [ $# -ge 2 ] && [ -n "${2:-}" ] || usage
+            SUMMARY_FILE="$2"; shift 2 ;;
+        *) usage ;;
+    esac
+done
+
+# Extract (crate_name, version) pairs from a Cargo.lock stream on stdin.
+parse_lock_pairs() {
+    awk '
+        /^\[\[package\]\]/ {
+            if (name != "" && ver != "") {
+                print name "@" ver
+            }
+            name = ""; ver = ""; in_pkg = 1; next
+        }
+        in_pkg && /^name = "/ {
+            s = $0; sub(/^name = "/, "", s); sub(/".*$/, "", s); name = s; next
+        }
+        in_pkg && /^version = "/ {
+            s = $0; sub(/^version = "/, "", s); sub(/".*$/, "", s); ver = s; next
+        }
+        in_pkg && /^\[/ {
+            if (name != "" && ver != "") {
+                print name "@" ver
+            }
+            name = ""; ver = ""; in_pkg = 0
+        }
+        END {
+            if (name != "" && ver != "") {
+                print name "@" ver
+            }
+        }
+    ' | LC_ALL=C sort -u
+}
+
+# Parse cargo-deny NDJSON advisory stream (or synthetic advisory JSON) into "RUSTSEC-ID|crate@version" lines.
+# Fails closed (returns 2) if any non-empty line is not valid JSON.
+extract_advisories() {
+    local json_file="$1"
+    local out_file="$2"
+    if [ ! -f "$json_file" ]; then
+        printf 'FAIL: advisory JSON file not found: %s\n' "$json_file" >&2
+        return 2
+    fi
+    if ! jq -s 'type == "array"' "$json_file" >/dev/null 2>&1; then
+        printf 'FAIL: malformed advisory JSON in %s\n' "$json_file" >&2
+        return 2
+    fi
+    jq -rs '
+        .[]
+        | select(.type == "diagnostic" and .fields.advisory != null)
+        | .fields as $f
+        | ($f.advisory.id // "") as $id
+        | (
+            if ($f.graphs | type) == "array" and ($f.graphs | length) > 0 then
+                $f.graphs[] | "\($id)|\(.Krate.name)@\(.Krate.version)"
+            elif ($f.advisory.package // "") != "" then
+                "\($id)|\($f.advisory.package)@\($f.advisory.version // "unknown")"
+            else
+                empty
+            end
+        )
+    ' "$json_file" | LC_ALL=C sort -u > "$out_file"
+}
+
+run_gate() {
+    local ev="$1"
+    local manifest="$2"
+    local base_sha="$3"
+    local head_sha="$4"
+    local adv_json="$5"
+    local repo_dir="${6:-.}"
+    local raw_json raw_err adv_keys total_adv line rc=0
+    local lock_dir lock_file base_pairs head_pairs added_pairs
+    local pr_introduced=0 pre_existing=0 id="" pkgver=""
+
+    case "$ev" in
+        push|merge_group|pull_request|workflow_dispatch) ;;
+        *) printf 'FAIL: unsupported --event %s\n' "$ev" >&2; return 2 ;;
+    esac
+
+    _TMP_DIR=$(mktemp -d /tmp/rust-adv-gate.XXXXXX)
+    local _this_tmp="$_TMP_DIR"
+    raw_json="$_this_tmp/deny.jsonl"
+    raw_err="$_this_tmp/deny.err"
+    adv_keys="$_this_tmp/advisories.keys"
+
+    if [ -n "$adv_json" ]; then
+        cat < "$adv_json" > "$raw_json"
+    else
+        command -v cargo >/dev/null 2>&1 || { printf 'FAIL: cargo not found on PATH\n' >&2; return 2; }
+        command -v jq >/dev/null 2>&1 || { printf 'FAIL: jq not found on PATH\n' >&2; return 2; }
+        [ -f "$repo_dir/$manifest" ] || { printf 'FAIL: manifest not found: %s\n' "$repo_dir/$manifest" >&2; return 2; }
+        if cargo deny --manifest-path "$repo_dir/$manifest" --locked --format json check advisories >"$raw_json" 2>"$raw_err"; then
+            rc=0
+        else
+            rc=$?
+        fi
+        # cargo-deny exits 0 (clean) or 1 (advisories found). Any other rc or empty non-JSON output is a tool failure.
+        case "$rc" in
+            0|1) ;;
+            *)
+                printf 'FAIL: cargo deny exited %d (tool/config error)\n' "$rc" >&2
+                cat "$raw_err" >&2
+                return 2
+                ;;
+        esac
+        if [ "$rc" -eq 1 ] && [ ! -s "$raw_json" ]; then
+            printf 'FAIL: cargo deny exited 1 with empty JSON output\n' >&2
+            cat "$raw_err" >&2
+            return 2
+        fi
+    fi
+
+    extract_advisories "$raw_json" "$adv_keys" || return 2
+
+    total_adv=$(wc -l < "$adv_keys" | tr -d ' ')
+    if [ "$total_adv" -eq 0 ]; then
+        printf 'rust-advisory-gate: PASS (0 advisories, event=%s, manifest=%s)\n' "$ev" "$manifest"
+        return 0
+    fi
+
+    # On non-PR events (push to main, merge_group, workflow_dispatch): WARN only (R357 §1).
+    if [ "$ev" != "pull_request" ]; then
+        while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            printf '::warning::Pre-existing RustSec advisory on %s: %s (does not block main per R357)\n' "$ev" "$line"
+        done < "$adv_keys"
+        if [ -n "$SUMMARY_FILE" ]; then
+            {
+                printf '### Rust Advisory Gate (WARN — `%s`)\n\n' "$ev"
+                printf '| Advisory | Crate@Version | Disposition |\n|---|---|---|\n'
+                awk -F'|' '{ printf "| `%s` | `%s` | WARN (pre-existing on `%s`) |\n", $1, $2, ev }' ev="$ev" "$adv_keys"
+            } >> "$SUMMARY_FILE"
+        fi
+        printf 'rust-advisory-gate: WARN (%s pre-existing advisories on %s; exit 0 per R357)\n' "$total_adv" "$ev"
+        return 0
+    fi
+
+    # pull_request: FAIL ONLY if this PR's own Cargo.lock diff adds or bumps into an affected crate@version.
+    [ -n "$base_sha" ] || { printf 'FAIL: --base-sha is required for --event pull_request\n' >&2; return 2; }
+    lock_dir=$(dirname "$manifest")
+    if [ "$lock_dir" = "." ]; then
+        lock_file="Cargo.lock"
+    else
+        lock_file="$lock_dir/Cargo.lock"
+    fi
+    [ -f "$repo_dir/$lock_file" ] || { printf 'FAIL: lockfile not found: %s\n' "$repo_dir/$lock_file" >&2; return 2; }
+
+    base_pairs="$_TMP_DIR/base.pairs"
+    head_pairs="$_TMP_DIR/head.pairs"
+    added_pairs="$_TMP_DIR/added.pairs"
+
+    if git -C "$repo_dir" cat-file -e "${base_sha}:${lock_file}" 2>/dev/null; then
+        git -C "$repo_dir" show "${base_sha}:${lock_file}" | parse_lock_pairs > "$base_pairs"
+    else
+        : > "$base_pairs"
+    fi
+    if git -C "$repo_dir" cat-file -e "${head_sha}:${lock_file}" 2>/dev/null; then
+        git -C "$repo_dir" show "${head_sha}:${lock_file}" | parse_lock_pairs > "$head_pairs"
+    else
+        parse_lock_pairs < "$repo_dir/$lock_file" > "$head_pairs"
+    fi
+    # Pairs present in HEAD Cargo.lock that were NOT present in BASE Cargo.lock.
+    LC_ALL=C comm -13 "$base_pairs" "$head_pairs" > "$added_pairs"
+
+    while IFS='|' read -r id pkgver; do
+        [ -n "$id" ] || continue
+        if grep -qxF -- "$pkgver" "$added_pairs"; then
+            printf '::error::PR Cargo.lock diff introduces affected dependency: %s (%s)\n' "$id" "$pkgver"
+            pr_introduced=$((pr_introduced + 1))
+        else
+            printf '::warning::Pre-existing advisory (unchanged in PR Cargo.lock): %s (%s)\n' "$id" "$pkgver"
+            pre_existing=$((pre_existing + 1))
+        fi
+    done < "$adv_keys"
+
+    if [ "$pr_introduced" -gt 0 ]; then
+        printf 'rust-advisory-gate: FAIL (%d advisory-affected crate(s) introduced by PR Cargo.lock diff; %d pre-existing warned)\n' \
+            "$pr_introduced" "$pre_existing" >&2
+        return 1
+    fi
+
+    printf 'rust-advisory-gate: WARN (0 introduced by PR Cargo.lock diff; %d pre-existing warned; exit 0 per R357)\n' "$pre_existing"
+    return 0
+}
+
+run_self_test() {
+    local st_dir
+    st_dir=$(mktemp -d /tmp/rust-adv-gate.selftest.XXXXXX)
+    _SELFTEST_DIR="$st_dir"
+
+    # Build a synthetic git repo with Cargo.lock history:
+    #   base commit: foo@1.0.0
+    #   vuln commit (PR adds demo-vuln@0.1.0): foo@1.0.0 + demo-vuln@0.1.0
+    #   fixed commit (PR bumps demo-vuln@0.1.1): foo@1.0.0 + demo-vuln@0.1.1
+    local repo="$st_dir/repo"
+    mkdir -p "$repo"
+    git -C "$repo" init -q
+    git -C "$repo" config core.hooksPath /dev/null
+    git -C "$repo" config user.email "test@paiml.com"
+    git -C "$repo" config user.name "Test"
+
+    printf '[package]\nname = "demo"\nversion = "0.1.0"\n' > "$repo/Cargo.toml"
+    printf '[[package]]\nname = "foo"\nversion = "1.0.0"\n' > "$repo/Cargo.lock"
+    git -C "$repo" add Cargo.toml Cargo.lock
+    git -C "$repo" commit -q -m "base"
+    local base_sha
+    base_sha=$(git -C "$repo" rev-parse HEAD)
+
+    printf '[[package]]\nname = "foo"\nversion = "1.0.0"\n\n[[package]]\nname = "demo-vuln"\nversion = "0.1.0"\n' > "$repo/Cargo.lock"
+    git -C "$repo" add Cargo.lock
+    git -C "$repo" commit -q -m "add demo-vuln 0.1.0"
+    local vuln_sha
+    vuln_sha=$(git -C "$repo" rev-parse HEAD)
+
+    printf '[[package]]\nname = "foo"\nversion = "1.0.0"\n\n[[package]]\nname = "demo-vuln"\nversion = "0.1.1"\n' > "$repo/Cargo.lock"
+    git -C "$repo" add Cargo.lock
+    git -C "$repo" commit -q -m "bump demo-vuln 0.1.1"
+    local fixed_sha
+    fixed_sha=$(git -C "$repo" rev-parse HEAD)
+
+    # Synthetic advisory DB diagnostic for RUSTSEC-9999-0001 on demo-vuln@0.1.0
+    local adv="$st_dir/adv.jsonl"
+    printf '{"type":"diagnostic","fields":{"advisory":{"id":"RUSTSEC-9999-0001","package":"demo-vuln"},"graphs":[{"Krate":{"name":"demo-vuln","version":"0.1.0"}}]}}\n' > "$adv"
+
+    # F1: push (main) with active advisory -> WARN (rc=0)
+    run_gate "push" "Cargo.toml" "" "$vuln_sha" "$adv" "$repo" >/dev/null || { printf 'self-test FAIL: F1 push must exit 0\n' >&2; exit 1; }
+
+    # F2: PR with untouched Cargo.lock -> WARN (rc=0)
+    run_gate "pull_request" "Cargo.toml" "$vuln_sha" "$vuln_sha" "$adv" "$repo" >/dev/null || { printf 'self-test FAIL: F2 unchanged PR must exit 0\n' >&2; exit 1; }
+
+    # F3: PR adding demo-vuln@0.1.0 -> FAIL (rc=1)
+    local rc=0
+    run_gate "pull_request" "Cargo.toml" "$base_sha" "$vuln_sha" "$adv" "$repo" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 1 ] || { printf 'self-test FAIL: F3 PR adding vuln must exit 1, got %d\n' "$rc" >&2; exit 1; }
+
+    # F4: PR bumping demo-vuln@0.1.0 -> 0.1.1 -> PASS/WARN (rc=0)
+    run_gate "pull_request" "Cargo.toml" "$vuln_sha" "$fixed_sha" "$adv" "$repo" >/dev/null || { printf 'self-test FAIL: F4 PR fixing vuln must exit 0\n' >&2; exit 1; }
+
+    # F5: Malformed JSON -> fail closed (rc=2)
+    local bad="$st_dir/bad.jsonl"
+    printf '{not-json\n' > "$bad"
+    rc=0
+    run_gate "push" "Cargo.toml" "" "$vuln_sha" "$bad" "$repo" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 2 ] || { printf 'self-test FAIL: F5 bad JSON must exit 2, got %d\n' "$rc" >&2; exit 1; }
+
+    printf 'rust-advisory-gate.sh --self-test: 5/5 PASS\n'
+}
+
+if [ "$SELF_TEST" -eq 1 ]; then
+    run_self_test
+    exit 0
+fi
+
+[ -n "$EVENT" ] || usage
+run_gate "$EVENT" "$MANIFEST" "$BASE_SHA" "$HEAD_SHA" "$ADVISORY_JSON"
