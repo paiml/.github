@@ -62,9 +62,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          EXPECTED_GATE_SHA256="93286ba47e809d0215ba42619211b76eada932029f513cb0d669ee9e3b358071"
-          EXPECTED_ANDON_SHA256="c143c832e688034ec3e00098e12682fded1340526f05a57e79d2353075ff0a3b"
-          EXPECTED_TEST_SHA256="970573d31a213eae3d35542b9c4b6d9c431f5721313144bbad830d273adeb8ed"
+          EXPECTED_GATE_SHA256="57917bf85e5f36a13dbf8f363bb8e3d8a89d71744f7a5102a838390fe1a6ec39"
+          EXPECTED_ANDON_SHA256="f9e8293afa0f715e019cf5edd10cf2ef7af7908055a60b8f62f972a9b16d5fa4"
+          EXPECTED_TEST_SHA256="9abf45bafed25502f2c69d147de422ea9992fbd6bc838a6d8a98b37f85564ded"
           for pair in \
             "rust-advisory-gate.sh:$EXPECTED_GATE_SHA256" \
             "rust-advisory-andon.sh:$EXPECTED_ANDON_SHA256" \

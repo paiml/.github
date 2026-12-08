@@ -259,6 +259,13 @@ run_andon() {
         printf 'COULD-NOT-CHECK: --repo is required (or set GITHUB_REPOSITORY)\n' >&2
         return "$CANT"
     fi
+    # The manifest is measured by cargo-deny AND written into the tracker issue: a plain repo-relative
+    # path only, so neither the scan nor the issue text can reach outside the checkout.
+    case "$manifest" in
+        ''|/*|..|../*|*/..|*/../*|*[!A-Za-z0-9._/-]*)
+            printf 'COULD-NOT-CHECK: --manifest must be a repo-relative path of [A-Za-z0-9._/-] without .., got: %s\n' "$manifest" >&2
+            return "$CANT" ;;
+    esac
     command -v jq >/dev/null 2>&1 || { printf 'COULD-NOT-CHECK: jq not found on PATH\n' >&2; return "$CANT"; }
     master_ref=$(normalize_master_issue "$master_raw") || return "$CANT"
 
@@ -290,10 +297,7 @@ run_andon() {
         local repo_abs manifest_abs neutral="$_this_tmp/neutral"
         mkdir -p "$neutral"
         repo_abs=$(pwd -P)
-        case "$manifest" in
-            /*) manifest_abs="$manifest" ;;
-            *) manifest_abs="$repo_abs/$manifest" ;;
-        esac
+        manifest_abs="$repo_abs/$manifest"
         if ! resolve_trusted_tools "$neutral" "$repo_abs" "$deny_override" 1; then
             cleanup_dir "$_this_tmp"
             return "$CANT"
@@ -485,7 +489,15 @@ if [ "${1:-}" = "api" ]; then
                 exit 1
             fi
             [ "$filter" -eq 0 ] || { printf 'stub gh: issue listing must be filtered by jq outside gh\n' >&2; exit 2; }
-            if [ "$slurp" -eq 1 ]; then jq -c '[.]' "$state"; else cat "$state"; fi
+            if [ -n "${STUB_GH_BAD_PAGES:-}" ]; then
+                printf '%s\n' "$STUB_GH_BAD_PAGES"
+            elif [ "$slurp" -eq 1 ]; then
+                # STUB_GH_PAGE_SIZE splits the open issues into pages, as GitHub does at per_page.
+                jq -c --argjson n "${STUB_GH_PAGE_SIZE:-100}" \
+                    '. as $a | [range(0; ([1, (($a | length) / $n | ceil)] | max)) as $i | $a[($i * $n):(($i + 1) * $n)]]' "$state"
+            else
+                cat "$state"
+            fi
             ;;
         *) printf 'stub gh: unexpected api endpoint: %s\n' "$endpoint" >&2; exit 2 ;;
     esac
@@ -669,7 +681,47 @@ STUB_EOF
         "$stub_gh" api --slurp 'repos/:owner/:repo/issues?state=open' >/dev/null 2>&1 || rc=$?
     [ "$rc" -ne 0 ] || { printf 'self-test FAIL: run 12 stub gh accepted --slurp without --paginate\n' >&2; exit 1; }
 
-    printf 'rust-advisory-andon.sh --self-test: 12/12 PASS\n'
+    # Run 13: the tracker sits on page 2 of the open advisory-andon issues (gh --paginate --slurp
+    # returns several pages). Every page is read: no duplicate tracker, no duplicate comment.
+    local paged_state="$st_dir/paged-state.json" before_issues before_comments
+    printf '[]\n' > "$paged_state"
+    STUB_GH_STATE="$paged_state" STUB_GH_CALLS="$calls_file" \
+        run_andon "demo-repo" "Cargo.toml" "#42" "$adv2" "" "$stub_gh" >/dev/null
+    jq '[{number: 900, title: "unrelated a", body: "", comments: []},
+         {number: 901, title: "unrelated b", body: "", comments: []}] + .' "$paged_state" > "$paged_state.tmp"
+    mv "$paged_state.tmp" "$paged_state"
+    before_issues=$(jq 'length' "$paged_state")
+    before_comments=$(jq '[.[].comments | length] | add' "$paged_state")
+    STUB_GH_STATE="$paged_state" STUB_GH_CALLS="$calls_file" STUB_GH_PAGE_SIZE=2 \
+        "$stub_gh" api --paginate --slurp 'repos/:owner/:repo/issues?state=open' | jq -e 'length >= 2' >/dev/null \
+        || { printf 'self-test FAIL: run 13 stub did not split the issues into pages\n' >&2; exit 1; }
+    STUB_GH_STATE="$paged_state" STUB_GH_CALLS="$calls_file" STUB_GH_PAGE_SIZE=2 \
+        run_andon "demo-repo" "Cargo.toml" "#42" "$adv2" "" "$stub_gh" >/dev/null
+    [ "$(jq 'length' "$paged_state")" -eq "$before_issues" ] || { printf 'self-test FAIL: run 13 tracker on page 2 was not found; a duplicate tracker was opened\n' >&2; exit 1; }
+    [ "$(jq '[.[].comments | length] | add' "$paged_state")" -eq "$before_comments" ] || { printf 'self-test FAIL: run 13 tracker on page 2 got a duplicate comment\n' >&2; exit 1; }
+
+    # Run 14: a listing that is not an array of pages (an error object, or a bare issue array) is
+    # COULD-NOT-CHECK (75); nothing is created from a listing that was not measured.
+    local bad_pages
+    for bad_pages in '{"message":"Bad credentials"}' '[{"number":1,"title":"x"}]' 'null' '[{}]'; do
+        before_issues=$(jq 'length' "$state_file")
+        rc=0
+        STUB_GH_STATE="$state_file" STUB_GH_CALLS="$calls_file" STUB_GH_BAD_PAGES="$bad_pages" \
+            run_andon "demo-repo" "Cargo.toml" "#42" "$adv2" "" "$stub_gh" >/dev/null 2>&1 || rc=$?
+        [ "$rc" -eq "$CANT" ] || { printf 'self-test FAIL: run 14 listing %s must exit %d, got %d\n' "$bad_pages" "$CANT" "$rc" >&2; exit 1; }
+        [ "$(jq 'length' "$state_file")" -eq "$before_issues" ] || { printf 'self-test FAIL: run 14 created an issue from an unmeasured listing\n' >&2; exit 1; }
+    done
+
+    # Run 15: --manifest is a plain repo-relative path (it is scanned and echoed into the issue).
+    local bad_manifest
+    for bad_manifest in "/etc/Cargo.toml" "../Cargo.toml" "a/../../Cargo.toml" 'Cargo.toml`x`' "a b/Cargo.toml"; do
+        rc=0
+        STUB_GH_STATE="$state_file" STUB_GH_CALLS="$calls_file" \
+            run_andon "demo-repo" "$bad_manifest" "#42" "$adv2" "" "$stub_gh" >/dev/null 2>&1 || rc=$?
+        [ "$rc" -eq "$CANT" ] || { printf 'self-test FAIL: run 15 --manifest %s must exit %d, got %d\n' "$bad_manifest" "$CANT" "$rc" >&2; exit 1; }
+    done
+
+    printf 'rust-advisory-andon.sh --self-test: 15/15 PASS\n'
 }
 
 if [ "$SELF_TEST" -eq 1 ]; then

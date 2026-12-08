@@ -85,7 +85,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          EXPECTED_ANDON_SHA256="c143c832e688034ec3e00098e12682fded1340526f05a57e79d2353075ff0a3b"
+          EXPECTED_ANDON_SHA256="f9e8293afa0f715e019cf5edd10cf2ef7af7908055a60b8f62f972a9b16d5fa4"
           ACTUAL_ANDON_SHA256=$(sha256sum .paiml-dot-github/scripts/rust-advisory-andon.sh | awk '{print $1}')
           if [ "$ACTUAL_ANDON_SHA256" != "$EXPECTED_ANDON_SHA256" ]; then
             printf 'COULD-NOT-CHECK: rust-advisory-andon.sh SHA-256 mismatch (got %s, want %s)\n' "$ACTUAL_ANDON_SHA256" "$EXPECTED_ANDON_SHA256" >&2

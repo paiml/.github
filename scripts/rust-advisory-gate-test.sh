@@ -579,4 +579,115 @@ f7_rc=0
 env -C "$f7_repo" PATH="$f7_bin:$PATH" GITHUB_STEP_SUMMARY="" bash "$GATE" --event pull_request_target --base-sha "$f7_base" --head-sha "$f7_head" --manifest Cargo.toml >/dev/null 2>&1 || f7_rc=$?
 [ "$f7_rc" -eq 2 ] || { printf 'FAIL F7p: pull_request_target must exit 2, got %d\n' "$f7_rc" >&2; exit 1; }
 
-printf 'rust-advisory-gate-test: PASS (F0..F7p + 3-script SHA-256 pins + mutant killed)\n'
+# F7q..F7s: the workflows' own shell steps are EXECUTED, not grepped. Each `run: |` body is extracted
+# from the YAML and run against good and bad inputs; then a mutant with its exits removed must turn the
+# bad case green, which proves each assertion here can fail.
+wf_step() {
+    awk -v n="      - name: $2" '$0 == n { s = 1; next } s && /^      - name:/ { exit } s && /^        run: \|/ { r = 1; next } r { sub(/^          /, ""); print }' "$1"
+}
+wf_step_to() {
+    wf_step "$1" "$2" > "$3"
+    [ -s "$3" ] || { printf 'FAIL F7q: could not extract step "%s" from %s\n' "$2" "$1" >&2; exit 1; }
+}
+wf_mutant() {
+    local l
+    while IFS= read -r l || [ -n "$l" ]; do
+        case "$l" in *'exit 2'*|*'exit 75'*) l="${l//exit 2/:}"; l="${l//exit 75/:}" ;; esac
+        printf '%s\n' "$l"
+    done < "$1" > "$2"
+}
+f7s_dir="$_TEST_TMP/f7-steps"
+mkdir -p "$f7s_dir"
+
+# F7q: gate_ref must be a 40-hex commit SHA (gate exits 2, andon 75); a 40-hex SHA passes.
+f7q() {
+    local wf="$1" want="$2" body="$f7s_dir/gate-ref-$2.sh" mutant="$f7s_dir/gate-ref-$2.mut.sh" ref rc
+    wf_step_to "$wf" "Verify gate_ref is a pinned 40-hex commit SHA" "$body"
+    GATE_REF=0123456789abcdef0123456789abcdef01234567 bash "$body" >/dev/null 2>&1 || { printf 'FAIL F7q: %s rejects a 40-hex gate_ref\n' "$wf" >&2; exit 1; }
+    for ref in main v1 0123456789abcdef0123456789abcdef0123456 0123456789ABCDEF0123456789ABCDEF01234567 \
+        '0123456789abcdef0123456789abcdef01234567 ' '' '0123456789abcdef0123456789abcdef01234567;x'; do
+        rc=0; GATE_REF="$ref" bash "$body" >/dev/null 2>&1 || rc=$?
+        [ "$rc" -eq "$want" ] || { printf 'FAIL F7q: %s gate_ref "%s" must exit %d, got %d\n' "$wf" "$ref" "$want" "$rc" >&2; exit 1; }
+    done
+    wf_mutant "$body" "$mutant"
+    rc=0; GATE_REF=main bash "$mutant" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 0 ] || { printf 'FAIL F7q: mutant of %s gate_ref step not killed (the test cannot fail)\n' "$wf" >&2; exit 1; }
+}
+f7q "$GATE_WF" 2
+f7q "$ANDON_WF" 75
+
+# F7r: the SHA-256 step passes on the reviewed scripts and blocks (2 / 75) on any tampered one.
+f7r() {
+    local wf="$1" want="$2" step="$3" body="$f7s_dir/sha-$2.sh" mutant="$f7s_dir/sha-$2.mut.sh" ws="$f7s_dir/ws-$2" name rc
+    shift 3
+    wf_step_to "$wf" "$step" "$body"
+    mkdir -p "$ws/.paiml-dot-github/scripts"
+    cp "$GATE" "$ANDON" "$HERE/rust-advisory-gate-test.sh" "$ws/.paiml-dot-github/scripts/"
+    (cd "$ws" && bash "$body") >/dev/null 2>&1 || { printf 'FAIL F7r: %s rejects the reviewed scripts\n' "$wf" >&2; exit 1; }
+    wf_mutant "$body" "$mutant"
+    for name in "$@"; do
+        printf '# tampered\n' >> "$ws/.paiml-dot-github/scripts/$name"
+        rc=0; (cd "$ws" && bash "$body") >/dev/null 2>&1 || rc=$?
+        [ "$rc" -eq "$want" ] || { printf 'FAIL F7r: %s with tampered %s must exit %d, got %d\n' "$wf" "$name" "$want" "$rc" >&2; exit 1; }
+        rc=0; (cd "$ws" && bash "$mutant") >/dev/null 2>&1 || rc=$?
+        [ "$rc" -eq 0 ] || { printf 'FAIL F7r: mutant of %s SHA step not killed for %s\n' "$wf" "$name" >&2; exit 1; }
+        cp "$HERE/$name" "$ws/.paiml-dot-github/scripts/$name"
+    done
+    rm -f "${ws:?}/.paiml-dot-github/scripts/$1"
+    rc=0; (cd "$ws" && bash "$body") >/dev/null 2>&1 || rc=$?
+    [ "$rc" -ne 0 ] || { printf 'FAIL F7r: %s passes with %s missing\n' "$wf" "$1" >&2; exit 1; }
+}
+f7r "$GATE_WF" 2 "Verify shared gate, andon, and test script SHA-256 hashes match reviewed workflow" \
+    rust-advisory-gate.sh rust-advisory-andon.sh rust-advisory-gate-test.sh
+f7r "$ANDON_WF" 75 "Verify shared andon script SHA-256 matches reviewed workflow" rust-advisory-andon.sh
+
+# F7s: the cargo-deny step. A stub cargo (first on PATH via $HOME/.cargo/bin) logs `install` calls and
+# installs a cargo-deny that reports STUB_INSTALL_VER. Exact 0.19.0 already present: no install. Missing:
+# installed. Wrong version after install: 2 / 75 and DENY_BIN is never exported.
+f7s() {
+    local wf="$1" want="$2" body="$f7s_dir/deny-$2.sh" mutant="$f7s_dir/deny-$2.mut.sh" home="$f7s_dir/home-$2" rc
+    local cache="$f7s_dir/cache-$2" log="$f7s_dir/install-$2.log" genv="$f7s_dir/genv-$2" gpath="$f7s_dir/gpath-$2"
+    wf_step_to "$wf" "Ensure cargo-deny 0.19.0 is installed" "$body"
+    wf_mutant "$body" "$mutant"
+    mkdir -p "$home/.cargo/bin"
+    cat > "$home/.cargo/bin/cargo" <<'STUB_CARGO_INSTALL'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$STUB_INSTALL_LOG"
+[ "$1" = install ] || exit 3
+root=""
+while [ $# -gt 0 ]; do case "$1" in --root) root="$2"; shift 2 ;; *) shift ;; esac; done
+[ -n "$root" ] || exit 4
+mkdir -p "$root/bin"
+printf '#!/bin/sh\necho "cargo-deny %s"\n' "$STUB_INSTALL_VER" > "$root/bin/cargo-deny"
+chmod +x "$root/bin/cargo-deny"
+STUB_CARGO_INSTALL
+    chmod +x "$home/.cargo/bin/cargo"
+    run_deny_step() {
+        : > "$log"; : > "$genv"; : > "$gpath"
+        (cd "$f7s_dir" && HOME="$home" RUNNER_TOOL_CACHE="$cache" GITHUB_ENV="$genv" GITHUB_PATH="$gpath" \
+            STUB_INSTALL_LOG="$log" STUB_INSTALL_VER="$1" bash "$2") >/dev/null 2>&1
+    }
+    # missing -> installed at the pinned root, DENY_BIN exported
+    rm -rf "${cache:?}"
+    run_deny_step 0.19.0 "$body" || { printf 'FAIL F7s: %s missing cargo-deny was not installed\n' "$wf" >&2; exit 1; }
+    grep -qF "install cargo-deny --version 0.19.0 --locked --force --root $cache/cargo-home-security" "$log" || { printf 'FAIL F7s: %s did not install pinned cargo-deny\n' "$wf" >&2; exit 1; }
+    grep -qxF "DENY_BIN=$cache/cargo-home-security/bin/cargo-deny" "$genv" || { printf 'FAIL F7s: %s did not export DENY_BIN\n' "$wf" >&2; exit 1; }
+    # exact version present -> no install call
+    run_deny_step 0.19.0 "$body" || { printf 'FAIL F7s: %s failed with cargo-deny 0.19.0 present\n' "$wf" >&2; exit 1; }
+    [ ! -s "$log" ] || { printf 'FAIL F7s: %s reinstalled an exact cargo-deny 0.19.0\n' "$wf" >&2; exit 1; }
+    # wrong version present and the install also yields the wrong version -> blocked, nothing exported
+    printf '#!/bin/sh\necho "cargo-deny 0.18.9"\n' > "$cache/cargo-home-security/bin/cargo-deny"
+    rc=0; run_deny_step 0.18.9 "$body" || rc=$?
+    [ "$rc" -eq "$want" ] || { printf 'FAIL F7s: %s wrong cargo-deny version must exit %d, got %d\n' "$wf" "$want" "$rc" >&2; exit 1; }
+    grep -qF 'install cargo-deny' "$log" || { printf 'FAIL F7s: %s did not try to replace a wrong cargo-deny\n' "$wf" >&2; exit 1; }
+    [ ! -s "$genv" ] || { printf 'FAIL F7s: %s exported DENY_BIN for a wrong cargo-deny\n' "$wf" >&2; exit 1; }
+    rc=0; run_deny_step 0.18.9 "$mutant" || rc=$?
+    [ "$rc" -eq 0 ] || { printf 'FAIL F7s: mutant of %s cargo-deny step not killed\n' "$wf" >&2; exit 1; }
+    # wrong version present, install fixes it -> passes
+    printf '#!/bin/sh\necho "cargo-deny 0.18.9"\n' > "$cache/cargo-home-security/bin/cargo-deny"
+    run_deny_step 0.19.0 "$body" || { printf 'FAIL F7s: %s did not replace a wrong cargo-deny\n' "$wf" >&2; exit 1; }
+}
+f7s "$GATE_WF" 2
+f7s "$ANDON_WF" 75
+
+printf 'rust-advisory-gate-test: PASS (F0..F7s + 3-script SHA-256 pins + executed workflow steps + mutants killed)\n'
