@@ -4,15 +4,20 @@
 # Policy (R357):
 #   - Runs `cargo deny --manifest-path <manifest> --locked --format json check advisories`
 #     with ZERO advisory-id ignores, ZERO --skip, and ZERO `|| true`.
-#   - On push (main), merge_group, or workflow_dispatch: WARN on advisories (exit 0).
+#   - On every event except pull_request (push, merge_group, workflow_dispatch, schedule,
+#     release, ...): WARN on advisories (exit 0).
 #   - On pull_request: FAIL (exit 1) ONLY when the PR's own Cargo.lock diff adds or
-#     bumps into an affected (crate, version). Otherwise WARN (exit 0).
+#     bumps into an affected (crate, version). Otherwise WARN (exit 0). The Cargo.lock is the
+#     one of the workspace root that `cargo locate-project --workspace` reports.
+#   - pull_request_target is refused (exit 2): its checkout is the base tree, not the PR.
 #   - Fails closed (exit 2) on missing tools, invalid JSON, or unreadable Cargo.lock.
+#   - cargo, rustc and cargo-deny are resolved outside the checkout and run from a neutral CWD,
+#     so the PR's rust-toolchain(.toml) and .cargo/config cannot replace them.
 #
 # Usage:
-#   rust-advisory-gate.sh --event <push|merge_group|pull_request|workflow_dispatch> \
+#   rust-advisory-gate.sh --event <pull_request|push|merge_group|workflow_dispatch|schedule|...> \
 #     [--manifest Cargo.toml] [--base-sha SHA] [--head-sha SHA] \
-#     [--advisory-json FILE] [--summary FILE]
+#     [--advisory-json FILE] [--summary FILE] [--cargo-deny ABS_BIN]
 #   rust-advisory-gate.sh --self-test
 #
 # mutation: s/pr_introduced=$((pr_introduced + 1))/pr_introduced=$((pr_introduced + 0))/ -> lets PR adding vulnerable crate pass
@@ -24,12 +29,13 @@ BASE_SHA=""
 HEAD_SHA="HEAD"
 ADVISORY_JSON=""
 SUMMARY_FILE="${GITHUB_STEP_SUMMARY:-}"
+CARGO_DENY_BIN=""
 SELF_TEST=0
 _TMP_DIR=""
 _SELFTEST_DIR=""
 
 usage() {
-    printf 'usage: %s --event <push|merge_group|pull_request|workflow_dispatch> [--manifest Cargo.toml] [--base-sha SHA] [--head-sha SHA] [--advisory-json FILE]\n' "$0" >&2
+    printf 'usage: %s --event <pull_request|push|merge_group|workflow_dispatch|schedule|...> [--manifest Cargo.toml] [--base-sha SHA] [--head-sha SHA] [--advisory-json FILE] [--summary FILE] [--cargo-deny ABS_BIN]\n' "$0" >&2
     exit 2
 }
 
@@ -46,6 +52,18 @@ cleanup() {
     esac
 }
 trap cleanup EXIT
+
+# Scratch git repo for tests: no hook (global or template) and no commit signing may run inside it.
+scratch_git_repo() {
+    local dir="$1" hooks="$2"
+    mkdir -p "$dir" "$hooks"
+    git -C "$dir" init -q
+    git -C "$dir" config core.hooksPath "$hooks"
+    git -C "$dir" config commit.gpgsign false
+    git -C "$dir" config tag.gpgsign false
+    git -C "$dir" config user.email "test@paiml.com"
+    git -C "$dir" config user.name "Test"
+}
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -68,9 +86,78 @@ while [ $# -gt 0 ]; do
         --summary)
             [ $# -ge 2 ] && [ -n "${2:-}" ] || usage
             SUMMARY_FILE="$2"; shift 2 ;;
+        --cargo-deny)
+            [ $# -ge 2 ] && [ -n "${2:-}" ] || usage
+            CARGO_DENY_BIN="$2"; shift 2 ;;
         *) usage ;;
     esac
 done
+
+# --- trusted measurement tools (identical in rust-advisory-andon.sh) --------------------------
+# Nothing from the checkout may choose which binaries run the measurement: a PR's
+# rust-toolchain(.toml) (channel or `[toolchain] path =`) and its .cargo/config ([alias],
+# build.rustc-wrapper) are discovered from the CWD, and cargo-deny runs "$CARGO metadata", which
+# runs rustc. So every binary is resolved from a neutral CWD, checked to be an absolute
+# executable outside the checkout, and run from that neutral CWD with CARGO/RUSTC pinned.
+T_TOOLCHAIN=""
+T_CARGO=""
+T_RUSTC=""
+T_DENY=""
+
+trusted_bin() {
+    local name="$1" path="$2" repo_abs="$3" real
+    case "$path" in
+        /*) ;;
+        *) printf 'COULD-NOT-CHECK: trusted %s is not an absolute path: %s\n' "$name" "${path:-<none>}" >&2; return 1 ;;
+    esac
+    if [ ! -f "$path" ] || [ ! -x "$path" ]; then
+        printf 'COULD-NOT-CHECK: trusted %s is not an executable file: %s\n' "$name" "$path" >&2
+        return 1
+    fi
+    real=$(readlink -f -- "$path") || { printf 'COULD-NOT-CHECK: cannot resolve %s\n' "$path" >&2; return 1; }
+    case "$real/" in
+        "$repo_abs"/*)
+            printf 'COULD-NOT-CHECK: %s resolves inside the checkout (%s); refusing a PR-controlled binary\n' "$name" "$real" >&2
+            return 1
+            ;;
+    esac
+}
+
+# resolve_trusted_tools NEUTRAL_DIR REPO_ABS DENY_OVERRIDE NEED_DENY(1|0)
+resolve_trusted_tools() {
+    local neutral="$1" repo_abs="$2" deny_override="$3" need_deny="${4:-1}"
+    T_TOOLCHAIN=""
+    if (cd "$neutral" && command -v rustup) >/dev/null 2>&1; then
+        T_TOOLCHAIN=$(cd "$neutral" && rustup show active-toolchain 2>/dev/null | awk 'NR == 1 { print $1 }') || T_TOOLCHAIN=""
+        [ -n "$T_TOOLCHAIN" ] || { printf 'COULD-NOT-CHECK: rustup has no active toolchain outside the checkout\n' >&2; return 1; }
+        T_CARGO=$(cd "$neutral" && RUSTUP_TOOLCHAIN="$T_TOOLCHAIN" rustup which cargo 2>/dev/null) || T_CARGO=""
+        T_RUSTC=$(cd "$neutral" && RUSTUP_TOOLCHAIN="$T_TOOLCHAIN" rustup which rustc 2>/dev/null) || T_RUSTC=""
+    else
+        T_CARGO=$(cd "$neutral" && command -v cargo) || T_CARGO=""
+        T_RUSTC=$(cd "$neutral" && command -v rustc) || T_RUSTC=""
+    fi
+    trusted_bin cargo "$T_CARGO" "$repo_abs" || return 1
+    trusted_bin rustc "$T_RUSTC" "$repo_abs" || return 1
+    [ "$need_deny" = "1" ] || return 0
+    if [ -n "$deny_override" ]; then
+        T_DENY="$deny_override"
+    else
+        T_DENY=$(cd "$neutral" && command -v cargo-deny) || T_DENY=""
+    fi
+    trusted_bin cargo-deny "$T_DENY" "$repo_abs" || return 1
+}
+
+# run_trusted NEUTRAL_DIR BIN ARGS...: run BIN from the neutral CWD with the trusted toolchain pinned.
+run_trusted() {
+    local neutral="$1"
+    shift
+    (
+        cd "$neutral" || exit 2
+        if [ -n "$T_TOOLCHAIN" ]; then export RUSTUP_TOOLCHAIN="$T_TOOLCHAIN"; fi
+        export CARGO="$T_CARGO" RUSTC="$T_RUSTC" RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER=""
+        exec "$@"
+    )
+}
 
 # Extract (crate_name, version) pairs from a Cargo.lock stream on stdin.
 parse_lock_pairs() {
@@ -149,21 +236,50 @@ run_gate() {
     local adv_json="$5"
     local repo_dir="${6:-.}"
     local raw_json raw_err adv_keys total_adv line rc=0
-    local lock_dir lock_file base_pairs head_pairs added_pairs
+    local lock_file base_pairs head_pairs added_pairs
     local pr_introduced=0 pre_existing=0 id="" pkgver=""
 
+    # Only pull_request may FAIL on the diff. pull_request_target is refused: its checkout is the BASE
+    # tree, so the PR's own Cargo.lock diff is never what gets measured (the gate could never fail),
+    # and it runs with secrets. Every other well-formed event (push, merge_group, workflow_dispatch,
+    # schedule, release, workflow_run, ...) WARNs.
     case "$ev" in
-        push|merge_group|pull_request|workflow_dispatch) ;;
-        *) printf 'FAIL: unsupported --event %s\n' "$ev" >&2; return 2 ;;
+        pull_request) ;;
+        pull_request_target)
+            printf 'FAIL: --event pull_request_target is refused: its checkout is the base tree, so the PR diff cannot be measured; run the gate on pull_request\n' >&2
+            return 2
+            ;;
+        ''|*[!a-z_]*) printf 'FAIL: invalid --event %s\n' "$ev" >&2; return 2 ;;
+        *) ;;
+    esac
+    case "$manifest" in
+        /*|..|../*|*/..|*/../*)
+            printf 'FAIL: --manifest must be a repo-relative path without .., got: %s\n' "$manifest" >&2
+            return 2
+            ;;
     esac
 
     _TMP_DIR=$(mktemp -d /tmp/rust-adv-gate.XXXXXX)
     local _this_tmp="$_TMP_DIR"
     local raw_out="$_this_tmp/deny.out"
     local empty_cfg="$_this_tmp/deny-empty.toml"
+    local neutral="$_this_tmp/neutral" repo_abs need_deny=1
     raw_json="$_this_tmp/deny.jsonl"
     raw_err="$_this_tmp/deny.err"
     adv_keys="$_this_tmp/advisories.keys"
+    mkdir -p "$neutral"
+
+    command -v jq >/dev/null 2>&1 || { printf 'FAIL: jq not found on PATH\n' >&2; cleanup_dir "$_this_tmp"; return 2; }
+    [ -f "$repo_dir/$manifest" ] || { printf 'FAIL: manifest not found: %s\n' "$repo_dir/$manifest" >&2; cleanup_dir "$_this_tmp"; return 2; }
+    repo_abs=$(cd "$repo_dir" && pwd -P) || { printf 'FAIL: cannot resolve %s\n' "$repo_dir" >&2; cleanup_dir "$_this_tmp"; return 2; }
+    [ -z "$adv_json" ] || need_deny=0
+    # cargo is needed for the measurement, and in PR mode for the workspace root even with --advisory-json.
+    if [ "$need_deny" -eq 1 ] || [ "$ev" = "pull_request" ]; then
+        if ! resolve_trusted_tools "$neutral" "$repo_abs" "$CARGO_DENY_BIN" "$need_deny"; then
+            cleanup_dir "$_this_tmp"
+            return 2
+        fi
+    fi
 
     if [ -n "$adv_json" ]; then
         if [ ! -f "$adv_json" ] || [ ! -r "$adv_json" ]; then
@@ -173,14 +289,13 @@ run_gate() {
         fi
         cat < "$adv_json" > "$raw_json"
     else
-        command -v cargo >/dev/null 2>&1 || { printf 'FAIL: cargo not found on PATH\n' >&2; cleanup_dir "$_this_tmp"; return 2; }
-        command -v cargo-deny >/dev/null 2>&1 || { printf 'FAIL: cargo-deny not found on PATH\n' >&2; cleanup_dir "$_this_tmp"; return 2; }
-        command -v jq >/dev/null 2>&1 || { printf 'FAIL: jq not found on PATH\n' >&2; cleanup_dir "$_this_tmp"; return 2; }
-        [ -f "$repo_dir/$manifest" ] || { printf 'FAIL: manifest not found: %s\n' "$repo_dir/$manifest" >&2; cleanup_dir "$_this_tmp"; return 2; }
         # Ephemeral empty-ignore config ensures no repo deny.toml can allowlist/hide an advisory ID (R357 §4).
         printf '[advisories]\nignore = []\n' > "$empty_cfg"
+        # Nothing from the checkout chooses the binaries: cargo-deny runs by absolute path from a neutral
+        # CWD (no rust-toolchain file, no .cargo/config alias or rustc-wrapper is discovered there) with
+        # CARGO/RUSTC pinned to the trusted toolchain and the rustc wrappers cleared.
         # cargo-deny --format json writes NDJSON diagnostics to stderr; --all-features covers optional deps; --config belongs to `check`.
-        if cargo deny --manifest-path "$repo_dir/$manifest" --locked --all-features --format json check --config "$empty_cfg" advisories >"$raw_out" 2>"$raw_json"; then
+        if run_trusted "$neutral" "$T_DENY" --manifest-path "$repo_abs/$manifest" --locked --all-features --format json check --config "$empty_cfg" advisories >"$raw_out" 2>"$raw_json"; then
             rc=0
         else
             rc=$?
@@ -259,51 +374,30 @@ run_gate() {
             return 2
         fi
     fi
-    case "$manifest" in
-        /*)
-            printf 'FAIL: --manifest must be a repo-relative path, got: %s\n' "$manifest" >&2
+    # Ask cargo (the trusted one, from the neutral CWD) which workspace root it uses for this manifest;
+    # its Cargo.lock is the one cargo-deny measured. No re-implementation of cargo's root walk
+    # ([workspace] exclude, nested workspaces, package.workspace all follow cargo itself).
+    local ws_manifest ws_dir
+    if ! ws_manifest=$(run_trusted "$neutral" "$T_CARGO" locate-project --workspace --message-format plain --manifest-path "$repo_abs/$manifest"); then
+        printf 'FAIL: cargo locate-project --workspace failed for %s\n' "$manifest" >&2
+        cleanup_dir "$_this_tmp"
+        return 2
+    fi
+    ws_dir=$(dirname "$ws_manifest")
+    case "$ws_dir" in
+        "$repo_abs") lock_file="Cargo.lock" ;;
+        "$repo_abs"/*) lock_file="${ws_dir#"$repo_abs"/}/Cargo.lock" ;;
+        *)
+            printf 'FAIL: cargo workspace root %s is outside the checkout %s\n' "$ws_dir" "$repo_abs" >&2
             cleanup_dir "$_this_tmp"
             return 2
             ;;
     esac
-    # Resolve Cargo's workspace-root Cargo.lock (nearest ancestor with [workspace] in Cargo.toml, matching Cargo),
-    # falling back to the nearest Cargo.lock if no ancestor declares [workspace].
-    lock_dir=$(dirname "$manifest")
-    local ws_dir="" nearest_lock="" cur_dir="$lock_dir" next_dir=""
-    while true; do
-        local candidate_toml candidate_lock
-        if [ "$cur_dir" = "." ] || [ "$cur_dir" = "/" ] || [ -z "$cur_dir" ]; then
-            candidate_toml="Cargo.toml"
-            candidate_lock="Cargo.lock"
-        else
-            candidate_toml="$cur_dir/Cargo.toml"
-            candidate_lock="$cur_dir/Cargo.lock"
-        fi
-        if [ -z "$ws_dir" ] && [ -f "$repo_dir/$candidate_toml" ] && grep -qE '^[[:space:]]*\[workspace\]' "$repo_dir/$candidate_toml"; then
-            ws_dir="$cur_dir"
-        fi
-        if [ -z "$nearest_lock" ] && [ -f "$repo_dir/$candidate_lock" ]; then
-            nearest_lock="$candidate_lock"
-        fi
-        if [ "$cur_dir" = "." ] || [ "$cur_dir" = "/" ] || [ -z "$cur_dir" ]; then
-            break
-        fi
-        next_dir=$(dirname "$cur_dir")
-        [ "$next_dir" != "$cur_dir" ] || break
-        cur_dir="$next_dir"
-    done
-    lock_file=""
-    if [ -n "$ws_dir" ]; then
-        if [ "$ws_dir" = "." ] || [ "$ws_dir" = "/" ]; then
-            [ -f "$repo_dir/Cargo.lock" ] && lock_file="Cargo.lock"
-        else
-            [ -f "$repo_dir/$ws_dir/Cargo.lock" ] && lock_file="$ws_dir/Cargo.lock"
-        fi
+    if ! git -C "$repo_dir" cat-file -e "${head_sha}:${lock_file}" 2>/dev/null && [ ! -f "$repo_dir/$lock_file" ]; then
+        printf 'FAIL: workspace Cargo.lock %s not found for manifest %s (cargo-deny ran --locked against it)\n' "$lock_file" "$manifest" >&2
+        cleanup_dir "$_this_tmp"
+        return 2
     fi
-    if [ -z "$lock_file" ]; then
-        lock_file="$nearest_lock"
-    fi
-    [ -n "$lock_file" ] || { printf 'FAIL: Cargo.lock not found for manifest %s in %s\n' "$manifest" "$repo_dir" >&2; cleanup_dir "$_this_tmp"; return 2; }
 
     base_pairs="$_this_tmp/base.pairs"
     head_pairs="$_this_tmp/head.pairs"
@@ -357,15 +451,14 @@ run_self_test() {
     #   vuln commit (PR adds demo-vuln@0.1.0): foo@1.0.0 + demo-vuln@0.1.0
     #   fixed commit (PR bumps demo-vuln@0.1.1): foo@1.0.0 + demo-vuln@0.1.1
     local repo="$st_dir/repo"
-    mkdir -p "$repo"
-    git -C "$repo" init -q
-    git -C "$repo" config core.hooksPath /dev/null
-    git -C "$repo" config user.email "test@paiml.com"
-    git -C "$repo" config user.name "Test"
+    scratch_git_repo "$repo" "$st_dir/no-hooks"
 
+    # Every package fixture has a target (src/lib.rs): the gate asks real cargo for the workspace root.
     printf '[package]\nname = "demo"\nversion = "0.1.0"\n' > "$repo/Cargo.toml"
     printf '[[package]]\nname = "foo"\nversion = "1.0.0"\n' > "$repo/Cargo.lock"
-    git -C "$repo" add Cargo.toml Cargo.lock
+    mkdir -p "$repo/src"
+    : > "$repo/src/lib.rs"
+    git -C "$repo" add Cargo.toml Cargo.lock src/lib.rs
     git -C "$repo" commit -q -m "base"
     local base_sha
     base_sha=$(git -C "$repo" rev-parse HEAD)
@@ -424,12 +517,21 @@ run_self_test() {
     run_gate "pull_request" "Cargo.toml" "$base_sha" "$vuln_sha" "$st_dir/does-not-exist.jsonl" "$repo" >/dev/null 2>&1 || rc=$?
     [ "$rc" -eq 2 ] || { printf 'self-test FAIL: F8 missing advisory-json must exit 2, got %d\n' "$rc" >&2; exit 1; }
 
-    # F9: Workspace member manifest (crates/sub/Cargo.toml) resolves root Cargo.lock
-    mkdir -p "$repo/crates/sub"
+    # F9: Workspace member manifest (crates/sub/Cargo.toml, listed in root [workspace] members) resolves root Cargo.lock
+    mkdir -p "$repo/crates/sub/src"
     printf '[package]\nname = "sub"\nversion = "0.1.0"\n' > "$repo/crates/sub/Cargo.toml"
+    : > "$repo/crates/sub/src/lib.rs"
+    printf '[workspace]\nmembers = ["crates/sub"]\n\n[package]\nname = "demo"\nversion = "0.1.0"\n' > "$repo/Cargo.toml"
     rc=0
     run_gate "pull_request" "crates/sub/Cargo.toml" "$base_sha" "$vuln_sha" "$adv" "$repo" >/dev/null 2>&1 || rc=$?
     [ "$rc" -eq 1 ] || { printf 'self-test FAIL: F9 workspace member manifest must resolve root Cargo.lock and exit 1, got %d\n' "$rc" >&2; exit 1; }
+
+    # F9b: a package that is in no workspace and has no Cargo.lock of its own fails closed (rc=2);
+    # the gate never diffs some other ancestor's lock that Cargo does not use.
+    git -C "$repo" checkout -q -- Cargo.toml
+    rc=0
+    run_gate "pull_request" "crates/sub/Cargo.toml" "$base_sha" "$vuln_sha" "$adv" "$repo" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 2 ] || { printf 'self-test FAIL: F9b standalone package without its own Cargo.lock must exit 2, got %d\n' "$rc" >&2; exit 1; }
 
     # F10: Absolute --manifest path fails closed (rc=2) without looping
     rc=0
@@ -489,10 +591,11 @@ run_self_test() {
     # F16: Nested standalone workspace (arbiter/Cargo.toml with [workspace]) resolves arbiter/Cargo.lock, not outer root Cargo.lock
     git -C "$repo" checkout -q -b nested-ws "$base_sha"
     printf '[workspace]\nmembers = []\n' > "$repo/Cargo.toml"
-    mkdir -p "$repo/arbiter"
+    mkdir -p "$repo/arbiter/src"
     printf '[workspace]\nmembers = ["."]\n[package]\nname = "arbiter"\nversion = "0.1.0"\n' > "$repo/arbiter/Cargo.toml"
     printf '[[package]]\nname = "foo"\nversion = "1.0.0"\n' > "$repo/arbiter/Cargo.lock"
-    git -C "$repo" add Cargo.toml arbiter/Cargo.toml arbiter/Cargo.lock
+    : > "$repo/arbiter/src/lib.rs"
+    git -C "$repo" add Cargo.toml arbiter/Cargo.toml arbiter/Cargo.lock arbiter/src/lib.rs
     git -C "$repo" commit -q -m "nested workspace base"
     local nested_base
     nested_base=$(git -C "$repo" rev-parse HEAD)
@@ -505,8 +608,59 @@ run_self_test() {
     run_gate "pull_request" "arbiter/Cargo.toml" "$nested_base" "$nested_head" "$adv" "$repo" >/dev/null 2>&1 || rc=$?
     [ "$rc" -eq 1 ] || { printf 'self-test FAIL: F16 nested standalone workspace must diff arbiter/Cargo.lock and exit 1, got %d\n' "$rc" >&2; exit 1; }
 
+    # F17: every non-PR trigger WARNs (rc=0) with an active advisory, not only push/merge_group/workflow_dispatch.
+    local ev_np
+    for ev_np in schedule release workflow_run check_suite repository_dispatch; do
+        rc=0
+        run_gate "$ev_np" "Cargo.toml" "" "$vuln_sha" "$adv" "$repo" >/dev/null 2>&1 || rc=$?
+        [ "$rc" -eq 0 ] || { printf 'self-test FAIL: F17 non-PR event %s must WARN (exit 0), got %d\n' "$ev_np" "$rc" >&2; exit 1; }
+    done
+
+    # F18: pull_request_target is refused (rc=2) whatever the advisories: under it the checkout is the BASE
+    # tree, so the PR's own Cargo.lock diff is never measured and a silent WARN would never fail.
+    rc=0
+    run_gate "pull_request_target" "Cargo.toml" "$base_sha" "$vuln_sha" "$adv" "$repo" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 2 ] || { printf 'self-test FAIL: F18 pull_request_target must exit 2, got %d\n' "$rc" >&2; exit 1; }
+    local empty_adv="$st_dir/empty.jsonl"
+    : > "$empty_adv"
+    rc=0
+    run_gate "pull_request_target" "Cargo.toml" "$base_sha" "$vuln_sha" "$empty_adv" "$repo" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 2 ] || { printf 'self-test FAIL: F18 pull_request_target with 0 advisories must exit 2, got %d\n' "$rc" >&2; exit 1; }
+
+    # F19: root [workspace] exclude = ["tools/x"]: tools/x is its own workspace root (Cargo says so), so the
+    # gate diffs tools/x/Cargo.lock. A PR adding the affected version there FAILs (rc=1) ...
+    git -C "$repo" checkout -q -f -b ws-exclude "$base_sha"
+    printf '[workspace]\nmembers = []\nexclude = ["tools/x"]\n' > "$repo/Cargo.toml"
+    mkdir -p "$repo/tools/x/src"
+    printf '[package]\nname = "x"\nversion = "0.1.0"\n' > "$repo/tools/x/Cargo.toml"
+    : > "$repo/tools/x/src/lib.rs"
+    printf '[[package]]\nname = "foo"\nversion = "1.0.0"\n' > "$repo/tools/x/Cargo.lock"
+    git -C "$repo" add Cargo.toml tools/x
+    git -C "$repo" commit -q -m "excluded package base"
+    local excl_base
+    excl_base=$(git -C "$repo" rev-parse HEAD)
+    printf '[[package]]\nname = "foo"\nversion = "1.0.0"\n\n[[package]]\nname = "demo-vuln"\nversion = "0.1.0"\n' > "$repo/tools/x/Cargo.lock"
+    git -C "$repo" add tools/x/Cargo.lock
+    git -C "$repo" commit -q -m "excluded package adds vuln"
+    local excl_head
+    excl_head=$(git -C "$repo" rev-parse HEAD)
+    rc=0
+    run_gate "pull_request" "tools/x/Cargo.toml" "$excl_base" "$excl_head" "$adv" "$repo" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 1 ] || { printf 'self-test FAIL: F19 excluded package must diff tools/x/Cargo.lock and exit 1, got %d\n' "$rc" >&2; exit 1; }
+
+    # F19b: ... and a PR that adds the affected version only to the ROOT lock (not used for tools/x) WARNs (rc=0).
+    git -C "$repo" checkout -q -b ws-exclude-root "$excl_base"
+    printf '[[package]]\nname = "foo"\nversion = "1.0.0"\n\n[[package]]\nname = "demo-vuln"\nversion = "0.1.0"\n' > "$repo/Cargo.lock"
+    git -C "$repo" add Cargo.lock
+    git -C "$repo" commit -q -m "root lock adds vuln"
+    local excl_root_head
+    excl_root_head=$(git -C "$repo" rev-parse HEAD)
+    rc=0
+    run_gate "pull_request" "tools/x/Cargo.toml" "$excl_base" "$excl_root_head" "$adv" "$repo" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 0 ] || { printf 'self-test FAIL: F19b excluded package must ignore the root Cargo.lock diff and exit 0, got %d\n' "$rc" >&2; exit 1; }
+
     SUMMARY_FILE="$saved_summary"
-    printf 'rust-advisory-gate.sh --self-test: 16/16 PASS\n'
+    printf 'rust-advisory-gate.sh --self-test: 21/21 PASS\n'
 }
 
 if [ "$SELF_TEST" -eq 1 ]; then

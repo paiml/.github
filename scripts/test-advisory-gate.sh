@@ -227,15 +227,28 @@ case "${1:-} ${2:-}" in
     jq --argjson n "$num" --arg b "$body" 'map(if .number==$n then .comments+=[{body:$b}] else . end)' "$STUB_GH_STATE" >"$STUB_GH_STATE.tmp"
     mv "$STUB_GH_STATE.tmp" "$STUB_GH_STATE"
     ;;
-  "api --paginate")
-    if [ "${3:-}" = "--slurp" ]; then
-      [ -n "${STUB_GH_FAIL:-}" ] && exit 1
-      cat "${STUB_GH_STATE:?}"
-      exit 0
-    fi
-    ep="${3:-}"; num="${ep#*/issues/}"; num="${num%/comments}"
-    jq -r --argjson n "$num" 'map(select(.number==$n)) | .[0].comments[]?.body // empty' "$STUB_GH_STATE"
+  "api "*)
+    # real gh 2.x: --slurp is rejected with --jq/--template and without --paginate; it prints an array of pages
+    shift; slurp=0 pag=0 filt=0 ep=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --slurp) slurp=1 ;; --paginate) pag=1 ;;
+        --jq|-q|--template|-t) filt=1; shift ;;
+        -H|--header|-X|--method|-f|-F|--field|--raw-field|--hostname|--input|--cache|-p|--preview) shift ;;
+        -*) ;; *) [ -n "$ep" ] || ep=$1 ;;
+      esac
+      shift
+    done
+    [ "$slurp$filt" = 11 ] && { echo 'the `--slurp` option is not supported with `--jq` or `--template`' >&2; exit 1; }
+    [ "$slurp$pag" = 10 ] && { echo '`--paginate` required when passing `--slurp`' >&2; exit 1; }
+    case "$ep" in
+      */comments*) num="${ep#*/issues/}"; num="${num%%/comments*}"
+        jq -r --argjson n "$num" 'map(select(.number==$n)) | .[0].comments[]?.body // empty' "$STUB_GH_STATE" ;;
+      *) [ -n "${STUB_GH_FAIL:-}" ] && exit 1
+        if [ "$slurp" = 1 ]; then jq -c '[.]' "$STUB_GH_STATE"; else cat "$STUB_GH_STATE"; fi ;;
+    esac
     ;;
+  *) echo "stub gh: unexpected: $*" >&2; exit 2 ;;
 esac
 STUB
 chmod +x "$T/bin/gh"

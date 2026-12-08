@@ -62,9 +62,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          EXPECTED_GATE_SHA256="ab4e6a78fa90ca2cc853a2a0d404e14634a7d88aaa98750f4d166a400a818735"
-          EXPECTED_ANDON_SHA256="7471f28d86d2be91f0540c7762d9dd6fef4d7d5e760c0dd1af105db13e3e0fa9"
-          EXPECTED_TEST_SHA256="e15b405dd6440e556e40bfe65e718e0b21d84bc4bac62197dcd7696429799e54"
+          EXPECTED_GATE_SHA256="93286ba47e809d0215ba42619211b76eada932029f513cb0d669ee9e3b358071"
+          EXPECTED_ANDON_SHA256="c143c832e688034ec3e00098e12682fded1340526f05a57e79d2353075ff0a3b"
+          EXPECTED_TEST_SHA256="970573d31a213eae3d35542b9c4b6d9c431f5721313144bbad830d273adeb8ed"
           for pair in \
             "rust-advisory-gate.sh:$EXPECTED_GATE_SHA256" \
             "rust-advisory-andon.sh:$EXPECTED_ANDON_SHA256" \
@@ -78,13 +78,18 @@ jobs:
             fi
           done
 
+      # Runs OUTSIDE the checkout: the PR's rust-toolchain file and .cargo/config are discovered from
+      # the working directory, so they must not choose the cargo that installs or reports cargo-deny.
+      # cargo-deny is then called by absolute path, never as the `deny` subcommand of cargo.
       - name: Ensure cargo-deny 0.19.0 is installed
         shell: bash
+        working-directory: ${{ runner.temp }}
         run: |
           set -euo pipefail
-          export PATH="$RUNNER_TOOL_CACHE/cargo-home-security/bin:$HOME/.cargo/bin:$PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          DENY_BIN="$RUNNER_TOOL_CACHE/cargo-home-security/bin/cargo-deny"
           cur_ver=""
-          if cur_ver=$(cargo deny --version 2>/dev/null); then
+          if [ -x "$DENY_BIN" ] && cur_ver=$("$DENY_BIN" --version 2>/dev/null); then
             :
           else
             cur_ver=""
@@ -92,12 +97,12 @@ jobs:
           if [ "$cur_ver" != "cargo-deny 0.19.0" ]; then
             cargo install cargo-deny --version 0.19.0 --locked --force --root "$RUNNER_TOOL_CACHE/cargo-home-security"
           fi
-          ver=$(cargo deny --version)
+          ver=$("$DENY_BIN" --version)
           printf '%s\n' "$ver"
           [ "$ver" = "cargo-deny 0.19.0" ] || { printf 'FAIL: expected cargo-deny 0.19.0, got %s\n' "$ver" >&2; exit 2; }
-          # GITHUB_PATH prepends each line, so the last line takes highest precedence.
+          echo "DENY_BIN=$DENY_BIN" >> "$GITHUB_ENV"
+          # rustup (and its default toolchain) for the scripts' trusted tool resolution.
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          echo "$RUNNER_TOOL_CACHE/cargo-home-security/bin" >> "$GITHUB_PATH"
 
       - name: Run R357 Rust advisory gate (self-test + live)
         shell: bash
@@ -113,9 +118,12 @@ jobs:
               --event pull_request \
               --manifest "$MANIFEST_PATH" \
               --base-sha "$PR_BASE_SHA" \
-              --head-sha HEAD
+              --head-sha HEAD \
+              --cargo-deny "$DENY_BIN"
           else
+            # Every other event (push, merge_group, workflow_dispatch, schedule, release, ...) WARNs.
             bash .paiml-dot-github/scripts/rust-advisory-gate.sh \
               --event "$GH_EVENT" \
-              --manifest "$MANIFEST_PATH"
+              --manifest "$MANIFEST_PATH" \
+              --cargo-deny "$DENY_BIN"
           fi

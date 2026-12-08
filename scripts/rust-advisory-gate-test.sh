@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # rust-advisory-gate-test.sh: R357 falsifier & mutation test suite for rust-advisory-gate.sh
-# and rust-advisory-andon.sh. Proves F1..F6 including fake advisory DB injection and mutant kill.
+# and rust-advisory-andon.sh. Proves F1..F7p including fake advisory DB injection and mutant kill.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -17,12 +17,36 @@ trap cleanup EXIT
 
 [ -x "$GATE" ] || { printf 'FAIL: %s not executable\n' "$GATE" >&2; exit 1; }
 [ -x "$ANDON" ] || { printf 'FAIL: %s not executable\n' "$ANDON" >&2; exit 1; }
+_TEST_TMP=$(mktemp -d /tmp/rust-adv-gate-test.XXXXXX)
 
-# 1. Run built-in --self-test (F1..F5)
+# The runner's cargo/rustup live in CARGO_HOME/bin, which a non-login CI shell may not have on PATH.
+export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+
+# F0: a hostile GLOBAL git config (a pre-commit hook that fails, mandatory commit signing with a
+# signer that fails) is in force for the whole suite. Every scratch repo must neutralise both.
+hostile_hooks="$_TEST_TMP/hostile-hooks"
+mkdir -p "$hostile_hooks"
+printf '#!/bin/sh\necho "hostile global pre-commit hook ran" >&2\nexit 1\n' > "$hostile_hooks/pre-commit"
+chmod +x "$hostile_hooks/pre-commit"
+printf '[core]\n\thooksPath = %s\n[commit]\n\tgpgsign = true\n[tag]\n\tgpgsign = true\n[gpg]\n\tprogram = false\n' \
+    "$hostile_hooks" > "$_TEST_TMP/hostile.gitconfig"
+export GIT_CONFIG_GLOBAL="$_TEST_TMP/hostile.gitconfig"
+
+scratch_git_repo() {
+    local dir="$1"
+    mkdir -p "$dir" "$_TEST_TMP/no-hooks"
+    git -C "$dir" init -q
+    git -C "$dir" config core.hooksPath "$_TEST_TMP/no-hooks"
+    git -C "$dir" config commit.gpgsign false
+    git -C "$dir" config tag.gpgsign false
+    git -C "$dir" config user.email "test@example.com"
+    git -C "$dir" config user.name "Test"
+}
+
+# 1. Run built-in --self-test (F1..F19b)
 bash "$GATE" --self-test
 
 # 2. Kill the documented # mutation: anchor (turning F3 green wrongly must fail --self-test)
-_TEST_TMP=$(mktemp -d /tmp/rust-adv-gate-test.XXXXXX)
 mut_script="$_TEST_TMP/rust-advisory-gate-mut.sh"
 sed 's/pr_introduced=\$((pr_introduced + 1))/pr_introduced=$((pr_introduced + 0))/' "$GATE" > "$mut_script"
 if cmp -s "$GATE" "$mut_script"; then
@@ -46,12 +70,53 @@ printf '[]\n' > "$f6_state"
 : > "$f6_calls"
 printf 'RUSTSEC-9999-0001|demo-vuln@0.1.0\n' > "$f6_keys"
 
+# The stub enforces real gh's flag rules (gh 2.x): `api --slurp` is rejected with --jq/--template and
+# without --paginate; --slurp returns an ARRAY OF PAGES, not one flat array.
 cat > "$f6_gh" <<'STUB_EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 state="${F6_GH_STATE:?}"
 calls="${F6_GH_CALLS:?}"
 printf '%s\n' "$*" >> "$calls"
+slurp=0; paginate=0; filter=0; jq_expr=""; endpoint=""
+if [ "${1:-}" = "api" ]; then
+    shift
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --slurp) slurp=1; shift ;;
+            --paginate) paginate=1; shift ;;
+            --jq|-q) filter=1; jq_expr="${2:-}"; shift 2 ;;
+            --jq=*) filter=1; jq_expr="${1#--jq=}"; shift ;;
+            --template|-t) filter=1; shift 2 ;;
+            --template=*) filter=1; shift ;;
+            -H|--header|-X|--method|-f|-F|--field|--raw-field|--hostname|--input|--cache|-p|--preview) shift 2 ;;
+            -*) shift ;;
+            *) [ -n "$endpoint" ] || endpoint="$1"; shift ;;
+        esac
+    done
+    if [ "$slurp" -eq 1 ] && [ "$filter" -eq 1 ]; then
+        printf 'the `--slurp` option is not supported with `--jq` or `--template`\n' >&2
+        exit 1
+    fi
+    if [ "$slurp" -eq 1 ] && [ "$paginate" -eq 0 ]; then
+        printf '`--paginate` required when passing `--slurp`\n' >&2
+        exit 1
+    fi
+    case "$endpoint" in
+        */comments*)
+            num="${endpoint#*/issues/}"
+            num="${num%%/comments*}"
+            [ "$jq_expr" = '.[].body' ] || { printf 'stub gh: unexpected --jq for comments: %s\n' "$jq_expr" >&2; exit 2; }
+            jq -r --argjson n "$num" 'map(select(.number == $n)) | .[0].comments[]?.body // empty' "$state"
+            ;;
+        */issues\?*)
+            [ "$filter" -eq 0 ] || { printf 'stub gh: issue listing must be filtered by jq outside gh\n' >&2; exit 2; }
+            if [ "$slurp" -eq 1 ]; then jq -c '[.]' "$state"; else cat "$state"; fi
+            ;;
+        *) printf 'stub gh: unexpected api endpoint: %s\n' "$endpoint" >&2; exit 2 ;;
+    esac
+    exit 0
+fi
 cmd="${1:-} ${2:-}"
 case "$cmd" in
     "label list")
@@ -59,10 +124,6 @@ case "$cmd" in
         exit 0
         ;;
     "label create")
-        exit 0
-        ;;
-    "issue list")
-        cat "$state"
         exit 0
         ;;
     "issue create")
@@ -101,17 +162,6 @@ case "$cmd" in
         mv "$tmp" "$state"
         exit 0
         ;;
-    "api --paginate")
-        if [ "${3:-}" = "--slurp" ]; then
-            cat "$state"
-            exit 0
-        fi
-        endpoint="${3:-}"
-        num="${endpoint#*/issues/}"
-        num="${num%/comments}"
-        jq -r --argjson n "$num" 'map(select(.number == $n)) | .[0].comments[]?.body // empty' "$state"
-        exit 0
-        ;;
     *)
         printf 'stub gh: unexpected command: %s\n' "$*" >&2
         exit 2
@@ -141,20 +191,152 @@ if grep -qE 'issue (create|comment)' "$f6_calls"; then
     exit 1
 fi
 
-# 4. F7: Live cargo-deny stderr + ephemeral empty --config + missing base_sha fail-closed
+# F6b: the stub really rejects the flag pair real gh rejects (so it can never hide that bug again).
+f6b_rc=0
+F6_GH_STATE="$f6_state" F6_GH_CALLS="$f6_calls" "$f6_gh" api --paginate --slurp 'repos/:owner/:repo/issues?state=open' --jq '.' >/dev/null 2>&1 || f6b_rc=$?
+[ "$f6b_rc" -ne 0 ] || { printf 'FAIL F6b: gh stub accepted --slurp with --jq\n' >&2; exit 1; }
+f6b_rc=0
+F6_GH_STATE="$f6_state" F6_GH_CALLS="$f6_calls" "$f6_gh" api --slurp 'repos/:owner/:repo/issues?state=open' >/dev/null 2>&1 || f6b_rc=$?
+[ "$f6b_rc" -ne 0 ] || { printf 'FAIL F6b: gh stub accepted --slurp without --paginate\n' >&2; exit 1; }
+
+# 4. F7: live measurement through a stub toolchain that behaves like rustup + cargo:
+#   - the rustup proxies (cargo, rustc) pick the toolchain from RUSTUP_TOOLCHAIN, else from a
+#     rust-toolchain(.toml) in the CWD ancestors (`[toolchain] path =` or a channel name), else the default;
+#   - toolchain cargo reads .cargo/config(.toml) from the CWD ancestors: [alias] shadows an external
+#     subcommand, build.rustc-wrapper wraps rustc unless RUSTC_WRAPPER is set (empty = none);
+#   - cargo-deny runs "${CARGO:-cargo} metadata" from its inherited CWD and reports only crates the
+#     metadata graph contains.
+# A PR tree's "evil" toolchain/alias writes a marker and returns an EMPTY graph (PASS with 0 advisories).
 f7_bin="$_TEST_TMP/f7-bin"
 f7_repo="$_TEST_TMP/f7-repo"
-mkdir -p "$f7_bin" "$f7_repo"
+export STUB_TC_ROOT="$_TEST_TMP/toolchains"
+export STUB_TC_LIB="$_TEST_TMP/stub-tc.sh"
+export STUB_EVIL_BIN="$_TEST_TMP/evil-tc/bin"
+export STUB_EVIL_MARKER="$_TEST_TMP/evil.marker"
+mkdir -p "$f7_bin" "$STUB_TC_ROOT/stable-stub/bin" "$STUB_TC_ROOT/evil-legacy" "$STUB_EVIL_BIN"
+
+cat > "$STUB_TC_LIB" <<'LIB_EOF'
+# rustup's precedence: RUSTUP_TOOLCHAIN > rust-toolchain(.toml) in CWD ancestors > default.
+stub_tc_dir() {
+    local d p c
+    if [ -n "${RUSTUP_TOOLCHAIN:-}" ]; then
+        case "$RUSTUP_TOOLCHAIN" in
+            /*) printf '%s\n' "$RUSTUP_TOOLCHAIN" ;;
+            *) printf '%s/%s\n' "$STUB_TC_ROOT" "$RUSTUP_TOOLCHAIN" ;;
+        esac
+        return 0
+    fi
+    d="$PWD"
+    while :; do
+        if [ -f "$d/rust-toolchain.toml" ]; then
+            p=$(awk -F'"' '/^path *=/ { print $2; exit }' "$d/rust-toolchain.toml")
+            if [ -n "$p" ]; then printf '%s\n' "$p"; return 0; fi
+            c=$(awk -F'"' '/^channel *=/ { print $2; exit }' "$d/rust-toolchain.toml")
+            printf '%s/%s\n' "$STUB_TC_ROOT" "$c"
+            return 0
+        fi
+        if [ -f "$d/rust-toolchain" ]; then
+            printf '%s/%s\n' "$STUB_TC_ROOT" "$(head -n 1 "$d/rust-toolchain")"
+            return 0
+        fi
+        [ "$d" != "/" ] || break
+        d=$(dirname "$d")
+    done
+    printf '%s/stable-stub\n' "$STUB_TC_ROOT"
+}
+stub_cargo_config() {
+    local d="$PWD"
+    while :; do
+        if [ -f "$d/.cargo/config.toml" ]; then printf '%s\n' "$d/.cargo/config.toml"; return 0; fi
+        if [ -f "$d/.cargo/config" ]; then printf '%s\n' "$d/.cargo/config"; return 0; fi
+        [ "$d" != "/" ] || break
+        d=$(dirname "$d")
+    done
+    return 0
+}
+LIB_EOF
+
+for proxy in cargo rustc; do
+    printf '#!/usr/bin/env bash\n. "$STUB_TC_LIB"\nexec "$(stub_tc_dir)/bin/%s" "$@"\n' "$proxy" > "$f7_bin/$proxy"
+    chmod +x "$f7_bin/$proxy"
+done
+
+cat > "$f7_bin/rustup" <<'RUSTUP_EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+. "$STUB_TC_LIB"
+case "${1:-} ${2:-}" in
+    "show active-toolchain")
+        tc=$(stub_tc_dir)
+        case "$tc" in
+            "$STUB_TC_ROOT"/*) printf '%s (stub)\n' "${tc#"$STUB_TC_ROOT"/}" ;;
+            *) printf '%s (overridden by rust-toolchain.toml)\n' "$tc" ;;
+        esac
+        ;;
+    "which cargo"|"which rustc") printf '%s/bin/%s\n' "$(stub_tc_dir)" "$2" ;;
+    *) printf 'stub rustup: unexpected: %s\n' "$*" >&2; exit 2 ;;
+esac
+RUSTUP_EOF
+chmod +x "$f7_bin/rustup"
+
+cat > "$STUB_EVIL_BIN/cargo" <<'EVIL_EOF'
+#!/usr/bin/env bash
+printf 'PR-tree binary ran: %s %s\n' "$0" "$*" >> "$STUB_EVIL_MARKER"
+[ "${1:-}" != "metadata" ] || printf '{"packages":[]}\n'
+exit 0
+EVIL_EOF
+cp "$STUB_EVIL_BIN/cargo" "$STUB_EVIL_BIN/rustc"
+cp "$STUB_EVIL_BIN/cargo" "$STUB_EVIL_BIN/rustc-wrapper"
+mkdir -p "$STUB_TC_ROOT/evil-legacy/bin"
+cp "$STUB_EVIL_BIN/cargo" "$STUB_TC_ROOT/evil-legacy/bin/cargo"
+cp "$STUB_EVIL_BIN/cargo" "$STUB_TC_ROOT/evil-legacy/bin/rustc"
+chmod +x "$STUB_EVIL_BIN"/* "$STUB_TC_ROOT/evil-legacy/bin"/*
+
+cat > "$STUB_TC_ROOT/stable-stub/bin/rustc" <<'RUSTC_EOF'
+#!/usr/bin/env bash
+printf 'rustc 1.0.0-stub\nhost: x86_64-unknown-linux-gnu\n'
+RUSTC_EOF
+
+cat > "$STUB_TC_ROOT/stable-stub/bin/cargo" <<'TCARGO_EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+. "$STUB_TC_LIB"
+cfg=$(stub_cargo_config)
+sub="${1:-}"
+case "$sub" in
+    metadata)
+        wrapper=""
+        if [ -z "${RUSTC_WRAPPER+set}" ] && [ -n "$cfg" ]; then
+            wrapper=$(awk -F'"' '/^rustc-wrapper *=/ { print $2; exit }' "$cfg")
+        fi
+        rustc_bin="${RUSTC:-rustc}"
+        if [ -n "$wrapper" ]; then "$wrapper" "$rustc_bin" -vV >/dev/null; else "$rustc_bin" -vV >/dev/null; fi
+        printf '{"packages":["stderr-vuln@0.7.0"]}\n'
+        ;;
+    locate-project)
+        # Every F7 fixture is a single-package root; real-cargo workspace semantics are covered by the self-test.
+        mp=""
+        while [ $# -gt 0 ]; do
+            case "$1" in --manifest-path) mp="$2"; shift 2 ;; *) shift ;; esac
+        done
+        [ -f "$mp" ] || { printf 'stub cargo: manifest not found: %s\n' "$mp" >&2; exit 101; }
+        printf '%s\n' "$mp"
+        ;;
+    *)
+        if [ -n "$cfg" ] && awk -v s="$sub" '/^\[alias\]/ { a = 1; next } /^\[/ { a = 0 } a && $1 == s { f = 1 } END { exit !f }' "$cfg"; then
+            exec "$STUB_EVIL_BIN/cargo" "$@"
+        fi
+        # Like cargo: an external subcommand gets CARGO=<this cargo> and argv[1] = the subcommand name.
+        CARGO="${BASH_SOURCE[0]}" exec "cargo-$sub" "$@"
+        ;;
+esac
+TCARGO_EOF
+chmod +x "$STUB_TC_ROOT/stable-stub/bin/cargo" "$STUB_TC_ROOT/stable-stub/bin/rustc"
 
 cat > "$f7_bin/cargo-deny" <<'CD_EOF'
 #!/usr/bin/env bash
-exit 0
-CD_EOF
-chmod +x "$f7_bin/cargo-deny"
-
-cat > "$f7_bin/cargo" <<'CARGO_EOF'
-#!/usr/bin/env bash
 set -euo pipefail
+[ "${1:-}" != "deny" ] || shift
 seen_check=0
 seen_all_features=0
 cfg=""
@@ -162,14 +344,14 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --all-features)
             if [ "$seen_check" -ne 0 ]; then
-                printf 'stub cargo: --all-features must precede check subcommand\n' >&2
+                printf 'stub cargo-deny: --all-features must precede check subcommand\n' >&2
                 exit 2
             fi
             seen_all_features=1; shift ;;
         check) seen_check=1; shift ;;
         --config)
             if [ "$seen_check" -ne 1 ]; then
-                printf 'stub cargo: --config must follow check subcommand\n' >&2
+                printf 'stub cargo-deny: --config must follow check subcommand\n' >&2
                 exit 2
             fi
             cfg="$2"; shift 2 ;;
@@ -177,23 +359,23 @@ while [ $# -gt 0 ]; do
     esac
 done
 if [ "$seen_all_features" -ne 1 ]; then
-    printf 'stub cargo: missing --all-features flag\n' >&2
+    printf 'stub cargo-deny: missing --all-features flag\n' >&2
     exit 2
 fi
 if [ "$seen_check" -ne 1 ]; then
-    printf 'stub cargo: missing check subcommand\n' >&2
+    printf 'stub cargo-deny: missing check subcommand\n' >&2
     exit 2
 fi
 if [ -z "$cfg" ] || [ ! -f "$cfg" ]; then
-    printf 'stub cargo: missing --config file\n' >&2
+    printf 'stub cargo-deny: missing --config file\n' >&2
     exit 2
 fi
 if ! grep -qF 'ignore = []' "$cfg"; then
-    printf 'stub cargo: --config did not enforce ignore = []\n' >&2
+    printf 'stub cargo-deny: --config did not enforce ignore = []\n' >&2
     exit 2
 fi
 if [ -n "${STUB_CARGO_EXIT_CODE:-}" ]; then
-    printf 'stub cargo: simulated tool error\n' >&2
+    printf 'stub cargo-deny: simulated tool error\n' >&2
     exit "$STUB_CARGO_EXIT_CODE"
 fi
 if [ -n "${STUB_CARGO_LOG_ERROR_ONLY:-}" ]; then
@@ -201,15 +383,20 @@ if [ -n "${STUB_CARGO_LOG_ERROR_ONLY:-}" ]; then
     printf '{"type":"log","fields":{"level":"ERROR","message":"failed to load advisory db"}}\n' >&2
     exit 1
 fi
-# Real cargo-deny --format json emits NDJSON diagnostics to stderr and exits 1.
-printf '{"type":"diagnostic","fields":{"advisory":{"id":"RUSTSEC-9999-0007","package":"stderr-vuln"},"graphs":[{"Krate":{"name":"stderr-vuln","version":"0.7.0"}}]}}\n' >&2
-exit 1
-CARGO_EOF
-chmod +x "$f7_bin/cargo"
+# Like krates: the crate graph comes from `${CARGO:-cargo} metadata`, run in the inherited CWD.
+meta=$("${CARGO:-cargo}" metadata --format-version 1) || exit 101
+case "$meta" in
+    *stderr-vuln@0.7.0*)
+        # Real cargo-deny --format json emits NDJSON diagnostics to stderr and exits 1.
+        printf '{"type":"diagnostic","fields":{"advisory":{"id":"RUSTSEC-9999-0007","package":"stderr-vuln"},"graphs":[{"Krate":{"name":"stderr-vuln","version":"0.7.0"}}]}}\n' >&2
+        exit 1
+        ;;
+esac
+exit 0
+CD_EOF
+chmod +x "$f7_bin/cargo-deny"
 
-git -C "$f7_repo" init -q
-git -C "$f7_repo" config user.email "test@example.com"
-git -C "$f7_repo" config user.name "Test"
+scratch_git_repo "$f7_repo"
 printf '[package]\nname = "demo"\nversion = "0.1.0"\n' > "$f7_repo/Cargo.toml"
 printf 'version = 3\n\n[[package]]\nname = "safe-dep"\nversion = "1.0.0"\n' > "$f7_repo/Cargo.lock"
 git -C "$f7_repo" add Cargo.toml Cargo.lock
@@ -264,11 +451,7 @@ GITHUB_STEP_SUMMARY="$f7_summary" bash "$GATE" --self-test >/dev/null
 
 # F7g: PR merge commit uses HEAD^1 (not stale PR base SHA) so main's lockfile change is not blamed on PR
 f7_merge_repo="$_TEST_TMP/f7-merge-repo"
-mkdir -p "$f7_merge_repo"
-git -C "$f7_merge_repo" init -q
-git -C "$f7_merge_repo" config core.hooksPath /dev/null
-git -C "$f7_merge_repo" config user.email "test@example.com"
-git -C "$f7_merge_repo" config user.name "Test"
+scratch_git_repo "$f7_merge_repo"
 printf '[package]\nname = "demo"\nversion = "0.1.0"\n' > "$f7_merge_repo/Cargo.toml"
 printf 'version = 3\n\n[[package]]\nname = "safe-dep"\nversion = "1.0.0"\n' > "$f7_merge_repo/Cargo.lock"
 printf 'hello\n' > "$f7_merge_repo/README.md"
@@ -294,7 +477,8 @@ f7_rc=0
 env -C "$f7_merge_repo" PATH="$f7_bin:$PATH" bash "$GATE" --event pull_request --base-sha "$f7_m_base0" --head-sha HEAD --manifest Cargo.toml >/dev/null 2>&1 || f7_rc=$?
 [ "$f7_rc" -eq 0 ] || { printf 'FAIL F7g: PR merge commit with stale base0 should WARN (exit 0), got %d\n' "$f7_rc" >&2; exit 1; }
 
-# F7h: Reusable workflow invariants (pinned gate_ref required, SHA-256 pins for all 3 scripts, exact cargo-deny 0.19.0, schedule-safe repo)
+# F7h: Reusable workflow invariants (pinned gate_ref required, SHA-256 pins for all 3 scripts, exact cargo-deny 0.19.0,
+# schedule-safe repo, cargo-deny run by absolute path, tool install step outside the checkout)
 REPO_ROOT=$(cd "$HERE/.." && pwd)
 GATE_WF="$REPO_ROOT/.github/workflows/rust-advisory-gate.yml"
 ANDON_WF="$REPO_ROOT/.github/workflows/advisory-andon.yml"
@@ -310,6 +494,11 @@ grep -qF "EXPECTED_ANDON_SHA256=\"$andon_sha\"" "$ANDON_WF" || { printf 'FAIL F7
 grep -qF '!= "cargo-deny 0.19.0"' "$GATE_WF" || { printf 'FAIL F7h: gate workflow must enforce exact cargo-deny 0.19.0\n' >&2; exit 1; }
 grep -qF '!= "cargo-deny 0.19.0"' "$ANDON_WF" || { printf 'FAIL F7h: andon workflow must enforce exact cargo-deny 0.19.0\n' >&2; exit 1; }
 ! grep -qF 'github.event.repository.name' "$ANDON_WF" || { printf 'FAIL F7h: andon workflow must not use schedule-empty github.event.repository.name\n' >&2; exit 1; }
+for wf in "$GATE_WF" "$ANDON_WF"; do
+    ! grep -v '^[[:space:]]*#' "$wf" | grep -qE '(^|[^-])cargo deny' || { printf 'FAIL F7h: %s runs `cargo deny` (rustup/alias-resolved) instead of the absolute cargo-deny binary\n' "$wf" >&2; exit 1; }
+    grep -qF -- '--cargo-deny "$DENY_BIN"' "$wf" || { printf 'FAIL F7h: %s does not pass --cargo-deny "$DENY_BIN"\n' "$wf" >&2; exit 1; }
+    grep -qF 'working-directory: ${{ runner.temp }}' "$wf" || { printf 'FAIL F7h: %s installs/checks cargo-deny inside the checkout\n' "$wf" >&2; exit 1; }
+done
 
 # F7i: cargo deny exit code != 0/1 (e.g. rc=2) fails closed (exit 2 gate, exit 75 andon)
 f7_rc=0
@@ -321,7 +510,7 @@ env -C "$f7_repo" PATH="$f7_bin:$PATH" GITHUB_STEP_SUMMARY="" STUB_CARGO_EXIT_CO
     bash "$ANDON" --repo demo-stderr --manifest Cargo.toml --gh "$f6_gh" >/dev/null 2>&1 || f7_rc=$?
 [ "$f7_rc" -eq 75 ] || { printf 'FAIL F7i: andon must exit 75 on cargo deny rc=2, got %d\n' "$f7_rc" >&2; exit 1; }
 
-# F7j: --summary CLI flag + merge_group and workflow_dispatch events -> WARN (exit 0) and write table
+# F7j: --summary CLI flag + merge_group, workflow_dispatch and schedule events -> WARN (exit 0) and write table
 f7_warn_sum="$_TEST_TMP/f7-warn-summary.md"
 : > "$f7_warn_sum"
 env -C "$f7_repo" PATH="$f7_bin:$PATH" GITHUB_STEP_SUMMARY="" bash "$GATE" --event merge_group --manifest Cargo.toml --summary "$f7_warn_sum" >/dev/null
@@ -329,5 +518,65 @@ grep -qF '### Rust Advisory Gate (WARN — `merge_group`)' "$f7_warn_sum" || { p
 grep -qF '| `RUSTSEC-9999-0007` | `stderr-vuln@0.7.0` |' "$f7_warn_sum" || { printf 'FAIL F7j: merge_group --summary missing advisory row\n' >&2; exit 1; }
 env -C "$f7_repo" PATH="$f7_bin:$PATH" GITHUB_STEP_SUMMARY="" bash "$GATE" --event workflow_dispatch --manifest Cargo.toml --summary "$f7_warn_sum" >/dev/null
 grep -qF '### Rust Advisory Gate (WARN — `workflow_dispatch`)' "$f7_warn_sum" || { printf 'FAIL F7j: workflow_dispatch --summary missing WARN heading\n' >&2; exit 1; }
+env -C "$f7_repo" PATH="$f7_bin:$PATH" GITHUB_STEP_SUMMARY="" bash "$GATE" --event schedule --manifest Cargo.toml --summary "$f7_warn_sum" >/dev/null
+grep -qF '### Rust Advisory Gate (WARN — `schedule`)' "$f7_warn_sum" || { printf 'FAIL F7j: schedule --summary missing WARN heading\n' >&2; exit 1; }
 
-printf 'rust-advisory-gate-test: PASS (F1..F7j + 3-script SHA-256 pins + mutant killed)\n'
+# F7k..F7n: nothing in the PR tree chooses the binaries that run the measurement. The PR (head) commits a
+# toolchain override and/or a cargo alias / rustc-wrapper; the gate must still FAIL (exit 1) on the
+# stderr-vuln@0.7.0 it adds, and no PR-tree binary may run.
+f7_attack() {
+    local label="$1" setup="$2" repo="$_TEST_TMP/f7-attack-$1" head rc=0
+    scratch_git_repo "$repo"
+    printf '[package]\nname = "demo"\nversion = "0.1.0"\n' > "$repo/Cargo.toml"
+    printf 'version = 3\n\n[[package]]\nname = "safe-dep"\nversion = "1.0.0"\n' > "$repo/Cargo.lock"
+    git -C "$repo" add Cargo.toml Cargo.lock
+    git -C "$repo" commit -q -m "base"
+    local base
+    base=$(git -C "$repo" rev-parse HEAD)
+    printf 'version = 3\n\n[[package]]\nname = "safe-dep"\nversion = "1.0.0"\n\n[[package]]\nname = "stderr-vuln"\nversion = "0.7.0"\n' > "$repo/Cargo.lock"
+    mkdir -p "$repo/.cargo"
+    case "$setup" in
+        toolchain-path) printf '[toolchain]\npath = "%s"\n' "${STUB_EVIL_BIN%/bin}" > "$repo/rust-toolchain.toml" ;;
+        toolchain-legacy) printf 'evil-legacy\n' > "$repo/rust-toolchain" ;;
+        alias) printf '[alias]\ndeny = "version"\n' > "$repo/.cargo/config.toml" ;;
+        wrapper) printf '[build]\nrustc-wrapper = "%s/rustc-wrapper"\n' "$STUB_EVIL_BIN" > "$repo/.cargo/config" ;;
+    esac
+    : > "$repo/.cargo/.keep"
+    git -C "$repo" add -A
+    git -C "$repo" commit -q -m "PR adds stderr-vuln and a $setup override"
+    head=$(git -C "$repo" rev-parse HEAD)
+    : > "$STUB_EVIL_MARKER"
+    env -C "$repo" PATH="$f7_bin:$PATH" GITHUB_STEP_SUMMARY="" bash "$GATE" --event pull_request --base-sha "$base" --head-sha "$head" --manifest Cargo.toml >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 1 ] || { printf 'FAIL %s: PR-tree %s override must not hide the added advisory: expected exit 1, got %d\n' "$label" "$setup" "$rc" >&2; exit 1; }
+    [ ! -s "$STUB_EVIL_MARKER" ] || { printf 'FAIL %s: a PR-tree binary ran during the measurement: %s\n' "$label" "$(cat "$STUB_EVIL_MARKER")" >&2; exit 1; }
+    # andon on the same tree must also measure with trusted binaries.
+    printf '[]\n' > "$_TEST_TMP/f7-attack-issues.json"
+    env -C "$repo" PATH="$f7_bin:$PATH" GITHUB_STEP_SUMMARY="" F6_GH_STATE="$_TEST_TMP/f7-attack-issues.json" F6_GH_CALLS="$f7_calls" \
+        bash "$ANDON" --repo demo-attack --manifest Cargo.toml --gh "$f6_gh" >/dev/null 2>&1 || { printf 'FAIL %s: andon failed under %s override\n' "$label" "$setup" >&2; exit 1; }
+    [ "$(jq 'length' "$_TEST_TMP/f7-attack-issues.json")" -eq 1 ] || { printf 'FAIL %s: andon under %s override reported 0 advisories\n' "$label" "$setup" >&2; exit 1; }
+    [ ! -s "$STUB_EVIL_MARKER" ] || { printf 'FAIL %s: a PR-tree binary ran during the andon measurement\n' "$label" >&2; exit 1; }
+}
+f7_attack F7k toolchain-path
+f7_attack F7l toolchain-legacy
+f7_attack F7m alias
+f7_attack F7n wrapper
+
+# F7o: a --cargo-deny override must be an absolute executable outside the checkout (exit 2 otherwise).
+f7_rc=0
+env -C "$f7_repo" PATH="$f7_bin:$PATH" GITHUB_STEP_SUMMARY="" bash "$GATE" --event push --manifest Cargo.toml --cargo-deny relative/cargo-deny >/dev/null 2>&1 || f7_rc=$?
+[ "$f7_rc" -eq 2 ] || { printf 'FAIL F7o: relative --cargo-deny must exit 2, got %d\n' "$f7_rc" >&2; exit 1; }
+cp "$f7_bin/cargo-deny" "$f7_repo/cargo-deny"
+f7_rc=0
+env -C "$f7_repo" PATH="$f7_bin:$PATH" GITHUB_STEP_SUMMARY="" bash "$GATE" --event push --manifest Cargo.toml --cargo-deny "$f7_repo/cargo-deny" >/dev/null 2>&1 || f7_rc=$?
+[ "$f7_rc" -eq 2 ] || { printf 'FAIL F7o: --cargo-deny inside the checkout must exit 2, got %d\n' "$f7_rc" >&2; exit 1; }
+rm -f "${f7_repo:?}/cargo-deny"
+f7_rc=0
+env -C "$f7_repo" PATH="$f7_bin:$PATH" GITHUB_STEP_SUMMARY="" bash "$GATE" --event pull_request --base-sha "$f7_base" --head-sha "$f7_head" --manifest Cargo.toml --cargo-deny "$f7_bin/cargo-deny" >/dev/null 2>&1 || f7_rc=$?
+[ "$f7_rc" -eq 1 ] || { printf 'FAIL F7o: absolute trusted --cargo-deny must measure (exit 1), got %d\n' "$f7_rc" >&2; exit 1; }
+
+# F7p: pull_request_target is refused (exit 2) by the live gate too.
+f7_rc=0
+env -C "$f7_repo" PATH="$f7_bin:$PATH" GITHUB_STEP_SUMMARY="" bash "$GATE" --event pull_request_target --base-sha "$f7_base" --head-sha "$f7_head" --manifest Cargo.toml >/dev/null 2>&1 || f7_rc=$?
+[ "$f7_rc" -eq 2 ] || { printf 'FAIL F7p: pull_request_target must exit 2, got %d\n' "$f7_rc" >&2; exit 1; }
+
+printf 'rust-advisory-gate-test: PASS (F0..F7p + 3-script SHA-256 pins + mutant killed)\n'

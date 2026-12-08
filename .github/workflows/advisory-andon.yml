@@ -85,20 +85,25 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          EXPECTED_ANDON_SHA256="7471f28d86d2be91f0540c7762d9dd6fef4d7d5e760c0dd1af105db13e3e0fa9"
+          EXPECTED_ANDON_SHA256="c143c832e688034ec3e00098e12682fded1340526f05a57e79d2353075ff0a3b"
           ACTUAL_ANDON_SHA256=$(sha256sum .paiml-dot-github/scripts/rust-advisory-andon.sh | awk '{print $1}')
           if [ "$ACTUAL_ANDON_SHA256" != "$EXPECTED_ANDON_SHA256" ]; then
             printf 'COULD-NOT-CHECK: rust-advisory-andon.sh SHA-256 mismatch (got %s, want %s)\n' "$ACTUAL_ANDON_SHA256" "$EXPECTED_ANDON_SHA256" >&2
             exit 75
           fi
 
+      # Runs OUTSIDE the checkout: the repo's rust-toolchain file and .cargo/config are discovered from
+      # the working directory, so they must not choose the cargo that installs or reports cargo-deny.
+      # cargo-deny is then called by absolute path, never as the `deny` subcommand of cargo.
       - name: Ensure cargo-deny 0.19.0 is installed
         shell: bash
+        working-directory: ${{ runner.temp }}
         run: |
           set -euo pipefail
-          export PATH="$RUNNER_TOOL_CACHE/cargo-home-security/bin:$HOME/.cargo/bin:$PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          DENY_BIN="$RUNNER_TOOL_CACHE/cargo-home-security/bin/cargo-deny"
           cur_ver=""
-          if cur_ver=$(cargo deny --version 2>/dev/null); then
+          if [ -x "$DENY_BIN" ] && cur_ver=$("$DENY_BIN" --version 2>/dev/null); then
             :
           else
             cur_ver=""
@@ -106,18 +111,20 @@ jobs:
           if [ "$cur_ver" != "cargo-deny 0.19.0" ]; then
             cargo install cargo-deny --version 0.19.0 --locked --force --root "$RUNNER_TOOL_CACHE/cargo-home-security"
           fi
-          ver=$(cargo deny --version)
+          ver=$("$DENY_BIN" --version)
           printf '%s\n' "$ver"
           [ "$ver" = "cargo-deny 0.19.0" ] || { printf 'COULD-NOT-CHECK: expected cargo-deny 0.19.0, got %s\n' "$ver" >&2; exit 75; }
-          # GITHUB_PATH prepends each line, so the last line takes highest precedence.
+          echo "DENY_BIN=$DENY_BIN" >> "$GITHUB_ENV"
+          # rustup (and its default toolchain) for the script's trusted tool resolution.
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          echo "$RUNNER_TOOL_CACHE/cargo-home-security/bin" >> "$GITHUB_PATH"
 
       - name: Scan default branch and update rolling RustSec tracker
         shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
           GH_TOKEN: ${{ github.token }}
+          # gh resolves the :owner/:repo placeholders from GH_REPO, not from the checkout's remotes.
+          GH_REPO: ${{ github.repository }}
           MANIFEST_PATH: ${{ inputs.manifest_path }}
           MASTER_ISSUE: ${{ inputs.master_issue }}
           TARGET_REPO_FULL: ${{ github.repository }}
@@ -128,4 +135,5 @@ jobs:
           bash .paiml-dot-github/scripts/rust-advisory-andon.sh \
             --repo "$TARGET_REPO" \
             --manifest "$MANIFEST_PATH" \
-            --master-issue "$MASTER_ISSUE"
+            --master-issue "$MASTER_ISSUE" \
+            --cargo-deny "$DENY_BIN"

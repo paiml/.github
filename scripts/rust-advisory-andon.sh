@@ -15,8 +15,10 @@
 #
 # Usage:
 #   rust-advisory-andon.sh --repo <repo> [--manifest Cargo.toml] [--master-issue <#N|N>] \
-#     [--advisory-json FILE] [--keys-file FILE] [--gh BIN]
+#     [--advisory-json FILE] [--keys-file FILE] [--gh BIN] [--cargo-deny ABS_BIN]
 #   rust-advisory-andon.sh --self-test
+#   cargo-deny runs by absolute path (--cargo-deny, else cargo-deny on PATH) from a neutral CWD, so
+#   the checkout's rust-toolchain file and .cargo/config cannot replace cargo, rustc or cargo-deny.
 set -euo pipefail
 
 CANT=75
@@ -26,12 +28,13 @@ MASTER_ISSUE=""
 ADVISORY_JSON=""
 KEYS_FILE=""
 GH_BIN="${GH:-gh}"
+CARGO_DENY_BIN=""
 SELF_TEST=0
 _TMP_DIR=""
 _SELFTEST_DIR=""
 
 usage() {
-    printf 'usage: %s --repo <repo> [--manifest Cargo.toml] [--master-issue <#N|N>] [--advisory-json FILE] [--keys-file FILE] [--gh BIN]\n' "$0" >&2
+    printf 'usage: %s --repo <repo> [--manifest Cargo.toml] [--master-issue <#N|N>] [--advisory-json FILE] [--keys-file FILE] [--gh BIN] [--cargo-deny ABS_BIN]\n' "$0" >&2
     exit "$CANT"
 }
 
@@ -70,9 +73,78 @@ while [ $# -gt 0 ]; do
         --gh)
             [ $# -ge 2 ] && [ -n "${2:-}" ] || usage
             GH_BIN="$2"; shift 2 ;;
+        --cargo-deny)
+            [ $# -ge 2 ] && [ -n "${2:-}" ] || usage
+            CARGO_DENY_BIN="$2"; shift 2 ;;
         *) usage ;;
     esac
 done
+
+# --- trusted measurement tools (identical in rust-advisory-gate.sh) ---------------------------
+# Nothing from the checkout may choose which binaries run the measurement: a PR's
+# rust-toolchain(.toml) (channel or `[toolchain] path =`) and its .cargo/config ([alias],
+# build.rustc-wrapper) are discovered from the CWD, and cargo-deny runs "$CARGO metadata", which
+# runs rustc. So every binary is resolved from a neutral CWD, checked to be an absolute
+# executable outside the checkout, and run from that neutral CWD with CARGO/RUSTC pinned.
+T_TOOLCHAIN=""
+T_CARGO=""
+T_RUSTC=""
+T_DENY=""
+
+trusted_bin() {
+    local name="$1" path="$2" repo_abs="$3" real
+    case "$path" in
+        /*) ;;
+        *) printf 'COULD-NOT-CHECK: trusted %s is not an absolute path: %s\n' "$name" "${path:-<none>}" >&2; return 1 ;;
+    esac
+    if [ ! -f "$path" ] || [ ! -x "$path" ]; then
+        printf 'COULD-NOT-CHECK: trusted %s is not an executable file: %s\n' "$name" "$path" >&2
+        return 1
+    fi
+    real=$(readlink -f -- "$path") || { printf 'COULD-NOT-CHECK: cannot resolve %s\n' "$path" >&2; return 1; }
+    case "$real/" in
+        "$repo_abs"/*)
+            printf 'COULD-NOT-CHECK: %s resolves inside the checkout (%s); refusing a PR-controlled binary\n' "$name" "$real" >&2
+            return 1
+            ;;
+    esac
+}
+
+# resolve_trusted_tools NEUTRAL_DIR REPO_ABS DENY_OVERRIDE NEED_DENY(1|0)
+resolve_trusted_tools() {
+    local neutral="$1" repo_abs="$2" deny_override="$3" need_deny="${4:-1}"
+    T_TOOLCHAIN=""
+    if (cd "$neutral" && command -v rustup) >/dev/null 2>&1; then
+        T_TOOLCHAIN=$(cd "$neutral" && rustup show active-toolchain 2>/dev/null | awk 'NR == 1 { print $1 }') || T_TOOLCHAIN=""
+        [ -n "$T_TOOLCHAIN" ] || { printf 'COULD-NOT-CHECK: rustup has no active toolchain outside the checkout\n' >&2; return 1; }
+        T_CARGO=$(cd "$neutral" && RUSTUP_TOOLCHAIN="$T_TOOLCHAIN" rustup which cargo 2>/dev/null) || T_CARGO=""
+        T_RUSTC=$(cd "$neutral" && RUSTUP_TOOLCHAIN="$T_TOOLCHAIN" rustup which rustc 2>/dev/null) || T_RUSTC=""
+    else
+        T_CARGO=$(cd "$neutral" && command -v cargo) || T_CARGO=""
+        T_RUSTC=$(cd "$neutral" && command -v rustc) || T_RUSTC=""
+    fi
+    trusted_bin cargo "$T_CARGO" "$repo_abs" || return 1
+    trusted_bin rustc "$T_RUSTC" "$repo_abs" || return 1
+    [ "$need_deny" = "1" ] || return 0
+    if [ -n "$deny_override" ]; then
+        T_DENY="$deny_override"
+    else
+        T_DENY=$(cd "$neutral" && command -v cargo-deny) || T_DENY=""
+    fi
+    trusted_bin cargo-deny "$T_DENY" "$repo_abs" || return 1
+}
+
+# run_trusted NEUTRAL_DIR BIN ARGS...: run BIN from the neutral CWD with the trusted toolchain pinned.
+run_trusted() {
+    local neutral="$1"
+    shift
+    (
+        cd "$neutral" || exit 2
+        if [ -n "$T_TOOLCHAIN" ]; then export RUSTUP_TOOLCHAIN="$T_TOOLCHAIN"; fi
+        export CARGO="$T_CARGO" RUSTC="$T_RUSTC" RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER=""
+        exec "$@"
+    )
+}
 
 # Normalize master_issue to "#<N>" or "<owner>/<repo>#<N>". Empty string stays empty.
 normalize_master_issue() {
@@ -178,6 +250,7 @@ run_andon() {
     local adv_json="$4"
     local keys_in="$5"
     local gh_cmd="$6"
+    local deny_override="${7:-}"
     local master_ref="" tracker_title raw_json raw_err adv_keys new_keys
     local total_adv new_count rc=0 issues_json existing_num existing_text
     local body comment_body section key
@@ -213,12 +286,24 @@ run_andon() {
             return "$CANT"
         fi
     else
-        command -v cargo >/dev/null 2>&1 || { printf 'COULD-NOT-CHECK: cargo not found on PATH\n' >&2; cleanup_dir "$_this_tmp"; return "$CANT"; }
-        command -v cargo-deny >/dev/null 2>&1 || { printf 'COULD-NOT-CHECK: cargo-deny not found on PATH\n' >&2; cleanup_dir "$_this_tmp"; return "$CANT"; }
         [ -f "$manifest" ] || { printf 'COULD-NOT-CHECK: manifest not found: %s\n' "$manifest" >&2; cleanup_dir "$_this_tmp"; return "$CANT"; }
+        local repo_abs manifest_abs neutral="$_this_tmp/neutral"
+        mkdir -p "$neutral"
+        repo_abs=$(pwd -P)
+        case "$manifest" in
+            /*) manifest_abs="$manifest" ;;
+            *) manifest_abs="$repo_abs/$manifest" ;;
+        esac
+        if ! resolve_trusted_tools "$neutral" "$repo_abs" "$deny_override" 1; then
+            cleanup_dir "$_this_tmp"
+            return "$CANT"
+        fi
         printf '[advisories]\nignore = []\n' > "$empty_cfg"
+        # Nothing from the checkout chooses the binaries: cargo-deny runs by absolute path from a neutral
+        # CWD (no rust-toolchain file, no .cargo/config alias or rustc-wrapper is discovered there) with
+        # CARGO/RUSTC pinned to the trusted toolchain and the rustc wrappers cleared.
         # cargo-deny --format json writes NDJSON diagnostics to stderr; --all-features covers optional deps; --config belongs to `check`.
-        if cargo deny --manifest-path "$manifest" --locked --all-features --format json check --config "$empty_cfg" advisories >"$raw_out" 2>"$raw_json"; then
+        if run_trusted "$neutral" "$T_DENY" --manifest-path "$manifest_abs" --locked --all-features --format json check --config "$empty_cfg" advisories >"$raw_out" 2>"$raw_json"; then
             rc=0
         else
             rc=$?
@@ -260,9 +345,16 @@ run_andon() {
     tracker_title="ADVISORY ANDON: ${repo} rustsec tracker"
     ensure_andon_label "$gh_cmd"
 
-    # Use paginated REST API directly (no search-index lag, no 500-issue cap).
-    if ! issues_json=$("$gh_cmd" api --paginate --slurp "repos/:owner/:repo/issues?labels=advisory-andon&state=open&per_page=100" --jq 'add | map(select(.pull_request == null) | {number, title, body})'); then
+    # Use paginated REST API directly (no search-index lag, no 500-issue cap). gh rejects --slurp
+    # together with --jq, so the page array is flattened by jq outside gh.
+    local pages_json
+    if ! pages_json=$("$gh_cmd" api --paginate --slurp "repos/:owner/:repo/issues?labels=advisory-andon&state=open&per_page=100"); then
         printf 'COULD-NOT-CHECK: gh api issue list failed\n' >&2
+        cleanup_dir "$_this_tmp"
+        return "$CANT"
+    fi
+    if ! issues_json=$(jq -c 'if type == "array" and all(.[]; type == "array") then add // [] | map(select(.pull_request == null) | {number, title, body}) else error("not an array of pages") end' <<< "$pages_json"); then
+        printf 'COULD-NOT-CHECK: gh api issue list returned JSON that is not an array of pages\n' >&2
         cleanup_dir "$_this_tmp"
         return "$CANT"
     fi
@@ -351,6 +443,54 @@ set -euo pipefail
 state="${STUB_GH_STATE:?}"
 calls="${STUB_GH_CALLS:?}"
 printf '%s\n' "$*" >> "$calls"
+# Real gh (2.x) flag rules: `api --slurp` is rejected with --jq/--template and without --paginate;
+# --slurp prints an ARRAY OF PAGES. Without --paginate only the first page (100 items) comes back.
+if [ "${1:-}" = "api" ]; then
+    shift
+    slurp=0; paginate=0; filter=0; jq_expr=""; endpoint=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --slurp) slurp=1; shift ;;
+            --paginate) paginate=1; shift ;;
+            --jq|-q) filter=1; jq_expr="${2:-}"; shift 2 ;;
+            --jq=*) filter=1; jq_expr="${1#--jq=}"; shift ;;
+            --template|-t) filter=1; shift 2 ;;
+            --template=*) filter=1; shift ;;
+            -H|--header|-X|--method|-f|-F|--field|--raw-field|--hostname|--input|--cache|-p|--preview) shift 2 ;;
+            -*) shift ;;
+            *) [ -n "$endpoint" ] || endpoint="$1"; shift ;;
+        esac
+    done
+    if [ "$slurp" -eq 1 ] && [ "$filter" -eq 1 ]; then
+        printf 'the `--slurp` option is not supported with `--jq` or `--template`\n' >&2
+        exit 1
+    fi
+    if [ "$slurp" -eq 1 ] && [ "$paginate" -eq 0 ]; then
+        printf '`--paginate` required when passing `--slurp`\n' >&2
+        exit 1
+    fi
+    case "$endpoint" in
+        */comments*)
+            num="${endpoint#*/issues/}"
+            num="${num%%/comments*}"
+            [ "$jq_expr" = '.[].body' ] || { printf 'stub gh: unexpected --jq for comments: %s\n' "$jq_expr" >&2; exit 2; }
+            if [ "$paginate" -eq 1 ]; then
+                jq -r --argjson n "$num" 'map(select(.number == $n)) | .[0].comments[]?.body // empty' "$state"
+            else
+                jq -r --argjson n "$num" 'map(select(.number == $n)) | .[0].comments[:100][]?.body // empty' "$state"
+            fi
+            ;;
+        */issues\?*)
+            if [ -n "${STUB_GH_FAIL_LIST:-}" ]; then
+                exit 1
+            fi
+            [ "$filter" -eq 0 ] || { printf 'stub gh: issue listing must be filtered by jq outside gh\n' >&2; exit 2; }
+            if [ "$slurp" -eq 1 ]; then jq -c '[.]' "$state"; else cat "$state"; fi
+            ;;
+        *) printf 'stub gh: unexpected api endpoint: %s\n' "$endpoint" >&2; exit 2 ;;
+    esac
+    exit 0
+fi
 cmd="${1:-} ${2:-}"
 case "$cmd" in
     "label list")
@@ -405,28 +545,6 @@ case "$cmd" in
         jq --argjson n "$num" --arg b "$body" \
             'map(if .number == $n then .comments += [{body: $b}] else . end)' "$state" > "$tmp"
         mv "$tmp" "$state"
-        exit 0
-        ;;
-    "api --paginate")
-        if [ "${3:-}" = "--slurp" ]; then
-            if [ -n "${STUB_GH_FAIL_LIST:-}" ]; then
-                exit 1
-            fi
-            cat "$state"
-            exit 0
-        fi
-        endpoint="${3:-}"
-        num="${endpoint#*/issues/}"
-        num="${num%/comments}"
-        jq -r --argjson n "$num" 'map(select(.number == $n)) | .[0].comments[]?.body // empty' "$state"
-        exit 0
-        ;;
-    "api "*)
-        # Without --paginate, simulate GitHub's 100-comment page cap so removing --paginate fails Run 9.
-        endpoint="${2:-}"
-        num="${endpoint#*/issues/}"
-        num="${num%/comments}"
-        jq -r --argjson n "$num" 'map(select(.number == $n)) | .[0].comments[:100][]?.body // empty' "$state"
         exit 0
         ;;
     *)
@@ -541,7 +659,17 @@ STUB_EOF
         ensure_andon_label "$stub_gh"
     grep -qF 'label create advisory-andon' "$calls_file" || { printf 'self-test FAIL: run 11 did not create missing advisory-andon label\n' >&2; exit 1; }
 
-    printf 'rust-advisory-andon.sh --self-test: 11/11 PASS\n'
+    # Run 12: the stub rejects what real gh rejects, so it can never again hide an invalid flag pair.
+    rc=0
+    STUB_GH_STATE="$state_file" STUB_GH_CALLS="$calls_file" \
+        "$stub_gh" api --paginate --slurp 'repos/:owner/:repo/issues?state=open' --jq '.' >/dev/null 2>&1 || rc=$?
+    [ "$rc" -ne 0 ] || { printf 'self-test FAIL: run 12 stub gh accepted --slurp with --jq\n' >&2; exit 1; }
+    rc=0
+    STUB_GH_STATE="$state_file" STUB_GH_CALLS="$calls_file" \
+        "$stub_gh" api --slurp 'repos/:owner/:repo/issues?state=open' >/dev/null 2>&1 || rc=$?
+    [ "$rc" -ne 0 ] || { printf 'self-test FAIL: run 12 stub gh accepted --slurp without --paginate\n' >&2; exit 1; }
+
+    printf 'rust-advisory-andon.sh --self-test: 12/12 PASS\n'
 }
 
 if [ "$SELF_TEST" -eq 1 ]; then
@@ -549,4 +677,4 @@ if [ "$SELF_TEST" -eq 1 ]; then
     exit 0
 fi
 
-run_andon "$REPO_NAME" "$MANIFEST" "$MASTER_ISSUE" "$ADVISORY_JSON" "$KEYS_FILE" "$GH_BIN"
+run_andon "$REPO_NAME" "$MANIFEST" "$MASTER_ISSUE" "$ADVISORY_JSON" "$KEYS_FILE" "$GH_BIN" "$CARGO_DENY_BIN"
