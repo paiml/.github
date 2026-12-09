@@ -72,6 +72,13 @@ case "${STUB_MODE:-}" in
     if [[ "${CARGO_TERM_COLOR:-}" != "never" ]]; then echo "expected CARGO_TERM_COLOR=never"; exit 2; fi
     if [[ " $* " == *" --lib "* ]]; then echo "error: no library targets found in package cohete"; exit 101; fi
     echo "test result: ok. (bin-only)"; exit 0 ;;
+  bin_only_pkg_mismatch)
+    if [[ " $* " == *" -p "* ]]; then echo "error: package ID specification 'repo' did not match any packages"; exit 101; fi
+    if [[ " $* " == *" --lib "* ]]; then echo "error: no library targets found in workspace"; exit 101; fi
+    echo "test result: ok. (bin-only after -p mismatch)"; exit 0 ;;
+  compile_err)
+    if [[ " $* " == *" --workspace "* ]]; then echo "error: failed to read /missing/Cargo.toml"; exit 101; fi
+    echo "test result: ok. (should not reach -p)"; exit 0 ;;
   virtual_ws)
     if [[ " $* " == *" --workspace "* ]]; then echo "error: no library targets found in workspace"; exit 101; fi
     echo "test result: ok. (-p fallback)"; exit 0 ;;
@@ -93,12 +100,14 @@ cov_case() {
     bad "$name: rc=$rc want=$want_rc calls=$calls: $(tail -1 "$t/cout")"
   fi
 }
-cov_case fail 1 member_fail    ""                  "coverage: failing workspace member test fails closed (no -p retry)"
-cov_case fail 1 anchored_decoy ""                  "coverage: failing test printing anchored ^error: no library targets found fails closed"
-cov_case fail 1 raw_exit_75    ""                  "coverage: raw exit 75 without no-lib error fails closed (no retry)"
-cov_case ok   3 bin_only       "--exclude ignored" "coverage: bin-only fallback works under CARGO_TERM_COLOR=always and omits TEST_ARGS on retries"
+cov_case fail 1 member_fail           ""                  "coverage: failing workspace member test fails closed (no -p retry)"
+cov_case fail 1 anchored_decoy        ""                  "coverage: failing test printing anchored ^error: no library targets found fails closed"
+cov_case fail 1 compile_err           ""                  "coverage: workspace compile/path-dep error fails closed (no -p retry)"
+cov_case fail 1 raw_exit_75           ""                  "coverage: raw exit 75 without scope error fails closed (no retry)"
+cov_case ok   3 bin_only              "--exclude ignored" "coverage: bin-only fallback works under CARGO_TERM_COLOR=always and omits TEST_ARGS on retries"
 grep -qF -- '--exclude ignored' <(head -1 "$t/clog") && ! grep -qF -- '--exclude ignored' <(tail -n +2 "$t/clog") \
   && ok "coverage: TEST_ARGS passed on primary call only (not -p or bin-only retries)" || bad "coverage: TEST_ARGS leaked to fallback"
-cov_case ok   2 virtual_ws     ""                  "coverage: -p fallback runs when cargo prints ^error: no library targets found with 0 tests"
-cov_case ok   1 pass           "-- --nocapture"    "coverage: clean workspace run passes in 1 call"
+cov_case ok   3 bin_only_pkg_mismatch ""                  "coverage: -p 'did not match' advances to bin-only fallback (no regression)"
+cov_case ok   2 virtual_ws            ""                  "coverage: -p fallback runs when cargo prints ^error: no library targets found with 0 tests"
+cov_case ok   1 pass                  "-- --nocapture"    "coverage: clean workspace run passes in 1 call"
 exit $fail

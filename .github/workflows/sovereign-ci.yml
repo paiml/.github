@@ -1097,18 +1097,23 @@ jobs:
           # coverage reflects all workspace members. Default stays `--lib` (root only) — see
           # test job comment for back-compat rationale.
           # FAIL-CLOSED (paiml/bashrs#651, mirrors paiml/bashrs#604): a narrower retry used to run
-          # after ANY failure, so a failing lib test in a workspace member was retried on the root
-          # package only and went green (even when test_via_coverage makes coverage the test verdict).
-          # Now a retry happens ONLY when cargo itself exits non-zero with "^error: no library targets
-          # found" AND emitted no test-execution lines (running N tests / test result:), meaning no
-          # test ran (e.g., virtual workspace or bin-only crate like cohete). Any real test failure
-          # or raw exit 75 exits 1 immediately with no narrower retry.
+          # after ANY failure, masking failing lib tests or workspace-wide compile/path-dep errors
+          # by falling back to `-p "$REPO_NAME"` or bin-only. Now a retry happens ONLY when cargo
+          # exits non-zero with a scope-selection error ("^error: no library targets found" or
+          # "^error: package ID specification .* did not match") AND emitted no test-execution lines
+          # (running N tests / test result:), preserving bin-only and virtual-workspace fallbacks
+          # (e.g., cohete, or repos whose package name differs from REPO_NAME) while failing closed
+          # on any test failure, compile/path-dep error, or raw exit 75.
+          set -o pipefail
           run_scope() {
             _log="$(mktemp)" || { echo "::error::mktemp failed"; return 1; }
             _rc=0
-            CARGO_TERM_COLOR=never cargo "$@" > "$_log" 2>&1 || _rc=$?
-            cat "$_log"
-            if [ "$_rc" -ne 0 ] && grep -Eq '^error: no library targets found' "$_log" \
+            if ! CARGO_TERM_COLOR=never cargo "$@" 2>&1 | tee "$_log"; then
+              _rc=${PIPESTATUS[0]}
+              [ "$_rc" -eq 0 ] && _rc=1
+            fi
+            if [ "$_rc" -ne 0 ] \
+               && grep -Eq '^error: (no library targets found|package ID specification .* did not match)' "$_log" \
                && ! grep -Eq '^(running [0-9]+ tests?|test result:)' "$_log"; then
               _rc=75
             elif [ "$_rc" -eq 75 ]; then
