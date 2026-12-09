@@ -66,6 +66,12 @@ case "${STUB_MODE:-}" in
       exit 101
     fi
     echo "test result: ok."; exit 0 ;;
+  midline_decoy)
+    if [[ " $* " == *" --workspace "* ]]; then
+      echo "warning: error: no library targets found"
+      exit 101
+    fi
+    echo "test result: ok."; exit 0 ;;
   raw_exit_75)
     echo "cargo exited 75 without no-lib error"; exit 75 ;;
   bin_only)
@@ -102,6 +108,7 @@ cov_case() {
 }
 cov_case fail 1 member_fail           ""                  "coverage: failing workspace member test fails closed (no -p retry)"
 cov_case fail 1 anchored_decoy        ""                  "coverage: failing test printing anchored ^error: no library targets found fails closed"
+cov_case fail 1 midline_decoy         ""                  "coverage: mid-line 'error: no library targets found' without test lines fails closed (^ anchor)"
 cov_case fail 1 compile_err           ""                  "coverage: workspace compile/path-dep error fails closed (no -p retry)"
 cov_case fail 1 raw_exit_75           ""                  "coverage: raw exit 75 without scope error fails closed (no retry)"
 cov_case ok   3 bin_only              "--exclude ignored" "coverage: bin-only fallback works under CARGO_TERM_COLOR=always and omits TEST_ARGS on retries"
@@ -110,4 +117,19 @@ grep -qF -- '--exclude ignored' <(head -1 "$t/clog") && ! grep -qF -- '--exclude
 cov_case ok   3 bin_only_pkg_mismatch ""                  "coverage: -p 'did not match' advances to bin-only fallback (no regression)"
 cov_case ok   2 virtual_ws            ""                  "coverage: -p fallback runs when cargo prints ^error: no library targets found with 0 tests"
 cov_case ok   1 pass                  "-- --nocapture"    "coverage: clean workspace run passes in 1 call"
+# Fail-closed checks for tee failure (cargo exits 0, tee exits 1) and mktemp failure.
+mkdir -p "$t/bin-tee-fail" "$t/bin-mktemp-fail"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$t/bin-tee-fail/tee"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$t/bin-mktemp-fail/mktemp"
+chmod +x "$t/bin-tee-fail/tee" "$t/bin-mktemp-fail/mktemp"
+: > "$t/clog"; rc=0
+PATH="$t/bin-tee-fail:$t/bin:$PATH" GITHUB_WORKSPACE="$t" TEST_SCOPE="--workspace --lib" REPO_NAME=bashrs \
+  STUB_MODE=pass STUB_LOG="$t/clog" bash -eo pipefail "$t/cov.sh" >"$t/cout" 2>&1 || rc=$?
+[ "$rc" -ne 0 ] && [ "$(wc -l < "$t/clog" | tr -d ' ')" -eq 1 ] \
+  && ok "coverage: tee failure while cargo exits 0 fails closed (rc=$rc calls=1)" || bad "coverage: tee failure did not fail closed (rc=$rc)"
+: > "$t/clog"; rc=0
+PATH="$t/bin-mktemp-fail:$t/bin:$PATH" GITHUB_WORKSPACE="$t" TEST_SCOPE="--workspace --lib" REPO_NAME=bashrs \
+  STUB_MODE=pass STUB_LOG="$t/clog" bash -eo pipefail "$t/cov.sh" >"$t/cout" 2>&1 || rc=$?
+[ "$rc" -ne 0 ] && [ "$(wc -l < "$t/clog" | tr -d ' ')" -eq 0 ] \
+  && ok "coverage: mktemp failure fails closed before running cargo (rc=$rc calls=0)" || bad "coverage: mktemp failure did not fail closed (rc=$rc)"
 exit $fail
