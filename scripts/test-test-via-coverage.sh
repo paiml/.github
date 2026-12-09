@@ -155,21 +155,61 @@ mk1="$(cat "$t/mklog1")"
 [ "$rc" -ne 0 ] && [ "$(wc -l < "$t/clog" | tr -d ' ')" -eq 0 ] && [ "$(cat "$t/mkcnt")" -eq 2 ] && [ -n "$mk1" ] && [ ! -e "$mk1" ] \
   && ok "coverage: mktemp failure (2nd) reached call 2, cleaned up 1st temp file, and failed closed (rc=$rc calls=0)" \
   || bad "coverage: mktemp failure (2nd) check failed (rc=$rc mkcnt=$(cat "$t/mkcnt") mk1=$mk1)"
-# Fail-closed check for empty or non-numeric _rc (case "$_rc" in ''|*[!0-9]*) _rc=1).
-mkdir -p "$t/bin-cat-bad" "$t/bin-cat-empty"
-printf '#!/usr/bin/env sh\nprintf "not-a-number\\n"\n' > "$t/bin-cat-bad/cat"
-printf '#!/usr/bin/env sh\nexit 1\n' > "$t/bin-cat-empty/cat"
-chmod +x "$t/bin-cat-bad/cat" "$t/bin-cat-empty/cat"
-: > "$t/clog"; rc=0
-PATH="$t/bin-cat-bad:$t/bin:$PATH" GITHUB_WORKSPACE="$t" TEST_SCOPE="--workspace --lib" REPO_NAME=bashrs \
+# Fail-closed checks for non-numeric and failed/empty _rcf (cat wrapper intercepts ONLY $MK_RCF).
+REAL_CAT="$(command -v cat)"
+mkdir -p "$t/bin-rcf-bad" "$t/bin-rcf-fail"
+cat > "$t/bin-rcf-bad/mktemp" <<'MKR'
+#!/usr/bin/env sh
+n=$(cat "$MK_CNT" 2>/dev/null || echo 0); n=$((n + 1)); printf '%s\n' "$n" > "$MK_CNT"
+p="$("$REAL_MKTEMP" "$@")" || exit 1
+[ "$n" -eq 2 ] && printf '%s\n' "$p" > "$MK_RCF"
+printf '%s\n' "$p"
+MKR
+cp "$t/bin-rcf-bad/mktemp" "$t/bin-rcf-fail/mktemp"
+cat > "$t/bin-rcf-bad/cat" <<'CATB'
+#!/usr/bin/env sh
+if [ "${1:-}" = "$( "$REAL_CAT" "$MK_RCF" 2>/dev/null )" ]; then printf 'not-a-number\n'; exit 0; fi
+exec "$REAL_CAT" "$@"
+CATB
+cat > "$t/bin-rcf-fail/cat" <<'CATF'
+#!/usr/bin/env sh
+if [ "${1:-}" = "$( "$REAL_CAT" "$MK_RCF" 2>/dev/null )" ]; then exit 1; fi
+exec "$REAL_CAT" "$@"
+CATF
+chmod +x "$t/bin-rcf-bad/mktemp" "$t/bin-rcf-fail/mktemp" "$t/bin-rcf-bad/cat" "$t/bin-rcf-fail/cat"
+: > "$t/clog"; : > "$t/mkcnt"; : > "$t/mkrcf"; rc=0
+PATH="$t/bin-rcf-bad:$t/bin:$PATH" REAL_MKTEMP="$REAL_MKTEMP" REAL_CAT="$REAL_CAT" MK_CNT="$t/mkcnt" MK_RCF="$t/mkrcf" \
+  GITHUB_WORKSPACE="$t" TEST_SCOPE="--workspace --lib" REPO_NAME=bashrs \
   STUB_MODE=pass STUB_LOG="$t/clog" sh -e "$t/cov.sh" >"$t/cout" 2>&1 || rc=$?
 [ "$rc" -ne 0 ] && [ "$(wc -l < "$t/clog" | tr -d ' ')" -eq 1 ] \
-  && ok "coverage: non-numeric _rcf fails closed (rc=$rc calls=1)" \
-  || bad "coverage: non-numeric _rcf did not fail closed (rc=$rc)"
-: > "$t/clog"; rc=0
-PATH="$t/bin-cat-empty:$t/bin:$PATH" GITHUB_WORKSPACE="$t" TEST_SCOPE="--workspace --lib" REPO_NAME=bashrs \
+  && grep -qF '::error::Coverage failed (exit 1)' "$t/cout" && ! grep -qF 'Illegal number' "$t/cout" \
+  && ok "coverage: non-numeric _rcf hits case guard cleanly (rc=$rc calls=1)" \
+  || bad "coverage: non-numeric _rcf did not hit case guard cleanly (rc=$rc: $(tail -2 "$t/cout"))"
+: > "$t/clog"; : > "$t/mkcnt"; : > "$t/mkrcf"; rc=0
+PATH="$t/bin-rcf-fail:$t/bin:$PATH" REAL_MKTEMP="$REAL_MKTEMP" REAL_CAT="$REAL_CAT" MK_CNT="$t/mkcnt" MK_RCF="$t/mkrcf" \
+  GITHUB_WORKSPACE="$t" TEST_SCOPE="--workspace --lib" REPO_NAME=bashrs \
   STUB_MODE=pass STUB_LOG="$t/clog" sh -e "$t/cov.sh" >"$t/cout" 2>&1 || rc=$?
 [ "$rc" -ne 0 ] && [ "$(wc -l < "$t/clog" | tr -d ' ')" -eq 1 ] \
-  && ok "coverage: failed/empty cat _rcf fails closed (rc=$rc calls=1)" \
-  || bad "coverage: failed/empty cat _rcf did not fail closed (rc=$rc)"
+  && grep -qF '::error::Coverage failed (exit 1)' "$t/cout" && ! grep -qF 'Illegal number' "$t/cout" \
+  && ok "coverage: failed/empty cat _rcf hits case guard cleanly (rc=$rc calls=1)" \
+  || bad "coverage: failed/empty cat _rcf did not hit case guard cleanly (rc=$rc: $(tail -2 "$t/cout"))"
+# Mutants on cov.sh: prove removing _tee_rc guard or case _rc guard breaks the corresponding check.
+sed 's/if \[ "\$_rc" -eq 0 \] && \[ "\$_tee_rc" -ne 0 \]; then/if false; then/' "$t/cov.sh" > "$t/cov_m_tee.sh"
+cmp -s "$t/cov_m_tee.sh" "$t/cov.sh" && bad "mutant M_COV_TEE did not apply" || {
+  : > "$t/clog"; rc=0
+  PATH="$t/bin-tee-fail:$t/bin:$PATH" GITHUB_WORKSPACE="$t" TEST_SCOPE="--workspace --lib" REPO_NAME=bashrs \
+    STUB_MODE=pass STUB_LOG="$t/clog" sh -e "$t/cov_m_tee.sh" >"$t/cout" 2>&1 || rc=$?
+  [ "$rc" -eq 0 ] && ok "mutant M_COV_TEE detected (removing _tee_rc guard flips tee_fail green)" \
+    || bad "mutant M_COV_TEE survived (rc=$rc)"
+}
+sed 's/'"''"'|\*\[!0-9\]\*) _rc=1 ;;/__disabled__) _rc=1 ;;/' "$t/cov.sh" > "$t/cov_m_case.sh"
+cmp -s "$t/cov_m_case.sh" "$t/cov.sh" && bad "mutant M_COV_CASE did not apply" || {
+  : > "$t/clog"; : > "$t/mkcnt"; : > "$t/mkrcf"; rc=0
+  PATH="$t/bin-rcf-bad:$t/bin:$PATH" REAL_MKTEMP="$REAL_MKTEMP" REAL_CAT="$REAL_CAT" MK_CNT="$t/mkcnt" MK_RCF="$t/mkrcf" \
+    GITHUB_WORKSPACE="$t" TEST_SCOPE="--workspace --lib" REPO_NAME=bashrs \
+    STUB_MODE=pass STUB_LOG="$t/clog" sh -e "$t/cov_m_case.sh" >"$t/cout" 2>&1 || rc=$?
+  ! grep -qF '::error::Coverage failed (exit 1)' "$t/cout" \
+    && ok "mutant M_COV_CASE detected (removing case guard loses Coverage failed (exit 1))" \
+    || bad "mutant M_COV_CASE survived"
+}
 exit $fail
