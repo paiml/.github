@@ -46,4 +46,48 @@ mutv M_ACCEPT_ANY_COV 's/\[ "\${R_COV}" = success \]/[ -n "${R_COV}" ]/' true fa
 mutv M_IGNORE_SKIPCOV 's/ \&\& \[ "\${SKIP_COVERAGE:-false}" != true \]//' true true always pull_request skipped success
 GIT_REF=refs/heads/main mutv M_IGNORE_OWED 's/ \&\& \[ "\$coverage_owed" = 1 \]\; then$/; then/' true false tag push skipped success
 mutv M_IGNORE_INPUT 's/\[ "\${TEST_VIA_COVERAGE:-false}" = true \]/true/' false false always pull_request skipped success
+# Run coverage step (paiml/bashrs#651): a failing workspace lib test must fail closed (no narrower retry).
+awk '/^      - name: Run coverage$/{g=1;next} g&&/^        run: \|$/{r=1;next} r&&/^      - /{exit} r{sub(/^          /,"");print}' "$f" > "$t/cov.sh"
+[ -s "$t/cov.sh" ] && ! grep -q '\${{' "$t/cov.sh" && ok "coverage script extracted, no unresolved expressions" || { bad "coverage extraction failed"; exit 1; }
+mkdir -p "$t/bin"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$t/bin/git"
+cat > "$t/bin/cargo" <<'CARGO_STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$STUB_LOG"
+case "${STUB_MODE:-}" in
+  member_fail)
+    if [[ " $* " == *" --workspace "* ]]; then echo "test result: FAILED. 1 failed (bashrs-oracle)"; exit 101; fi
+    echo "test result: ok. 10 passed (bashrs)"; exit 0 ;;
+  stdout_decoy)
+    if [[ " $* " == *" --workspace "* ]]; then echo 'assertion failed: expected "no library targets found"'; exit 101; fi
+    echo "test result: ok."; exit 0 ;;
+  bin_only)
+    if [[ " $* " == *" --lib "* ]]; then echo "error: no library targets found in package cohete"; exit 101; fi
+    echo "test result: ok. (bin-only)"; exit 0 ;;
+  virtual_ws)
+    if [[ " $* " == *" --workspace "* ]]; then echo "error: no library targets found in workspace"; exit 101; fi
+    echo "test result: ok. (-p fallback)"; exit 0 ;;
+  pass)
+    echo "test result: ok."; exit 0 ;;
+  *) echo "unknown STUB_MODE=${STUB_MODE:-}" >&2; exit 2 ;;
+esac
+CARGO_STUB
+chmod +x "$t/bin/git" "$t/bin/cargo"
+cov_case() {
+  local want_rc=$1 want_calls=$2 mode=$3 name=$4 rc=0 calls=0
+  : > "$t/clog"
+  PATH="$t/bin:$PATH" GITHUB_WORKSPACE="$t" TEST_SCOPE="--workspace --lib" REPO_NAME=bashrs TEST_ARGS="" \
+    STUB_MODE="$mode" STUB_LOG="$t/clog" bash "$t/cov.sh" >"$t/cout" 2>&1 || rc=$?
+  calls=$(wc -l < "$t/clog" | tr -d ' ')
+  if { [ "$want_rc" = ok ] && [ "$rc" -eq 0 ]; } || { [ "$want_rc" = fail ] && [ "$rc" -ne 0 ]; }; then
+    [ "$calls" -eq "$want_calls" ] && ok "$name (rc=$rc calls=$calls)" || bad "$name: calls=$calls want=$want_calls"
+  else
+    bad "$name: rc=$rc want=$want_rc calls=$calls: $(tail -1 "$t/cout")"
+  fi
+}
+cov_case fail 1 member_fail  "coverage: failing workspace member test fails closed (no -p retry)"
+cov_case fail 1 stdout_decoy "coverage: test stdout mentioning 'no library targets found' fails closed"
+cov_case ok   3 bin_only     "coverage: bin-only repo falls back when cargo prints ^error: no library targets found"
+cov_case ok   2 virtual_ws   "coverage: -p fallback runs when cargo prints ^error: no library targets found"
+cov_case ok   1 pass         "coverage: clean workspace run passes in 1 call"
 exit $fail
