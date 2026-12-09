@@ -1096,20 +1096,43 @@ jobs:
           # PMAT-159 (2026-04-20): `test_workspace: true` opts into `--workspace --lib` so
           # coverage reflects all workspace members. Default stays `--lib` (root only) — see
           # test job comment for back-compat rationale.
-          cargo llvm-cov test $TEST_SCOPE --no-cfg-coverage --no-cfg-coverage-nightly --lcov --output-path lcov.info $TEST_ARGS 2>&1 || \
-          cargo llvm-cov test --lib --no-cfg-coverage --no-cfg-coverage-nightly -p "$REPO_NAME" --lcov --output-path lcov.info 2>&1 || \
-          # BIN-ONLY FALLBACK (2026-07-30). Every branch above passes `--lib`, and
-          # `cargo test --lib` does not merely fail on a crate without a [lib] — it
-          # ERRORS: "no library targets found in package <name>" (exit 101). So a
-          # bin-only repo could never produce coverage; cohete's job went red for
-          # this and nothing else. Dropping `--lib` covers bins, integration tests
-          # and doctests, and works with or without a [lib].
-          #
-          # Purely additive: a crate that HAS a lib target satisfies one of the
-          # branches above and never reaches this line, so behaviour is unchanged
-          # for every repo that works today.
-          cargo llvm-cov test --no-cfg-coverage --no-cfg-coverage-nightly --lcov --output-path lcov.info 2>&1 || \
-          { echo "::error::Coverage failed — check workspace path dependencies"; exit 1; }
+          # FAIL-CLOSED (paiml/bashrs#651, mirrors paiml/bashrs#604): a narrower retry used to run
+          # after ANY failure, masking failing lib tests or workspace-wide compile/path-dep errors
+          # by falling back to `-p "$REPO_NAME"` or bin-only. Now a retry happens ONLY when cargo
+          # exits non-zero with a scope-selection error ("^error: no library targets found" or
+          # "^error: package ID specification .* did not match") AND emitted no test-execution lines
+          # (running N tests / test result:), preserving bin-only and virtual-workspace fallbacks
+          # (e.g., cohete, or repos whose package name differs from REPO_NAME) while failing closed
+          # on any test failure, compile/path-dep error, or raw exit 75.
+          set -o pipefail
+          run_scope() {
+            _log="$(mktemp)" || { echo "::error::mktemp failed"; return 1; }
+            _rc=0
+            if ! CARGO_TERM_COLOR=never cargo "$@" 2>&1 | tee "$_log"; then
+              _rc=${PIPESTATUS[0]}
+              [ "$_rc" -eq 0 ] && _rc=1
+            fi
+            if [ "$_rc" -ne 0 ] \
+               && grep -Eq '^error: (no library targets found|package ID specification .* did not match)' "$_log" \
+               && ! grep -Eq '^(running [0-9]+ tests?|test result:)' "$_log"; then
+              _rc=75
+            elif [ "$_rc" -eq 75 ]; then
+              _rc=1
+            fi
+            rm -f "$_log"
+            return "$_rc"
+          }
+          rc=0; run_scope llvm-cov test $TEST_SCOPE --no-cfg-coverage --no-cfg-coverage-nightly --lcov --output-path lcov.info $TEST_ARGS || rc=$?
+          if [ "$rc" -eq 75 ]; then
+            rc=0; run_scope llvm-cov test --lib --no-cfg-coverage --no-cfg-coverage-nightly -p "$REPO_NAME" --lcov --output-path lcov.info || rc=$?
+          fi
+          if [ "$rc" -eq 75 ]; then
+            rc=0; run_scope llvm-cov test --no-cfg-coverage --no-cfg-coverage-nightly --lcov --output-path lcov.info || rc=$?
+          fi
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::Coverage failed (exit $rc) — a test failure is never retried on a narrower scope"
+            exit 1
+          fi
       - name: Enforce coverage floor (OPT-IN ratchet — PMAT build-system audit gap #1)
         # ZERO BEHAVIOR CHANGE GUARANTEE:
         #   When inputs.coverage_min is empty (the default for EVERY repo that

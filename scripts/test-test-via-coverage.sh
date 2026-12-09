@@ -46,4 +46,90 @@ mutv M_ACCEPT_ANY_COV 's/\[ "\${R_COV}" = success \]/[ -n "${R_COV}" ]/' true fa
 mutv M_IGNORE_SKIPCOV 's/ \&\& \[ "\${SKIP_COVERAGE:-false}" != true \]//' true true always pull_request skipped success
 GIT_REF=refs/heads/main mutv M_IGNORE_OWED 's/ \&\& \[ "\$coverage_owed" = 1 \]\; then$/; then/' true false tag push skipped success
 mutv M_IGNORE_INPUT 's/\[ "\${TEST_VIA_COVERAGE:-false}" = true \]/true/' false false always pull_request skipped success
+# Run coverage step (paiml/bashrs#651): a failing workspace lib test must fail closed (no narrower retry).
+awk '/^      - name: Run coverage$/{g=1;next} g&&/^        run: \|$/{r=1;next} r&&/^      - /{exit} r{sub(/^          /,"");print}' "$f" > "$t/cov.sh"
+[ -s "$t/cov.sh" ] && ! grep -q '\${{' "$t/cov.sh" && ok "coverage script extracted, no unresolved expressions" || { bad "coverage extraction failed"; exit 1; }
+mkdir -p "$t/bin"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$t/bin/git"
+cat > "$t/bin/cargo" <<'CARGO_STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$STUB_LOG"
+case "${STUB_MODE:-}" in
+  member_fail)
+    if [[ " $* " == *" --workspace "* ]]; then echo "running 1 test"; echo "test result: FAILED. 1 failed (bashrs-oracle)"; exit 101; fi
+    echo "test result: ok. 10 passed (bashrs)"; exit 0 ;;
+  anchored_decoy)
+    if [[ " $* " == *" --workspace "* ]]; then
+      echo "running 1 test"
+      echo "error: no library targets found"
+      echo "test result: FAILED. 1 failed"
+      exit 101
+    fi
+    echo "test result: ok."; exit 0 ;;
+  midline_decoy)
+    if [[ " $* " == *" --workspace "* ]]; then
+      echo "warning: error: no library targets found"
+      exit 101
+    fi
+    echo "test result: ok."; exit 0 ;;
+  raw_exit_75)
+    echo "cargo exited 75 without no-lib error"; exit 75 ;;
+  bin_only)
+    if [[ "${CARGO_TERM_COLOR:-}" != "never" ]]; then echo "expected CARGO_TERM_COLOR=never"; exit 2; fi
+    if [[ " $* " == *" --lib "* ]]; then echo "error: no library targets found in package cohete"; exit 101; fi
+    echo "test result: ok. (bin-only)"; exit 0 ;;
+  bin_only_pkg_mismatch)
+    if [[ " $* " == *" -p "* ]]; then echo "error: package ID specification 'repo' did not match any packages"; exit 101; fi
+    if [[ " $* " == *" --lib "* ]]; then echo "error: no library targets found in workspace"; exit 101; fi
+    echo "test result: ok. (bin-only after -p mismatch)"; exit 0 ;;
+  compile_err)
+    if [[ " $* " == *" --workspace "* ]]; then echo "error: failed to read /missing/Cargo.toml"; exit 101; fi
+    echo "test result: ok. (should not reach -p)"; exit 0 ;;
+  virtual_ws)
+    if [[ " $* " == *" --workspace "* ]]; then echo "error: no library targets found in workspace"; exit 101; fi
+    echo "test result: ok. (-p fallback)"; exit 0 ;;
+  pass)
+    echo "test result: ok."; exit 0 ;;
+  *) echo "unknown STUB_MODE=${STUB_MODE:-}" >&2; exit 2 ;;
+esac
+CARGO_STUB
+chmod +x "$t/bin/git" "$t/bin/cargo"
+cov_case() {
+  local want_rc=$1 want_calls=$2 mode=$3 targs=$4 name=$5 rc=0 calls=0
+  : > "$t/clog"
+  PATH="$t/bin:$PATH" CARGO_TERM_COLOR=always GITHUB_WORKSPACE="$t" TEST_SCOPE="--workspace --lib" REPO_NAME=bashrs TEST_ARGS="$targs" \
+    STUB_MODE="$mode" STUB_LOG="$t/clog" bash -eo pipefail "$t/cov.sh" >"$t/cout" 2>&1 || rc=$?
+  calls=$(wc -l < "$t/clog" | tr -d ' ')
+  if { [ "$want_rc" = ok ] && [ "$rc" -eq 0 ]; } || { [ "$want_rc" = fail ] && [ "$rc" -ne 0 ]; }; then
+    [ "$calls" -eq "$want_calls" ] && ok "$name (rc=$rc calls=$calls)" || bad "$name: calls=$calls want=$want_calls"
+  else
+    bad "$name: rc=$rc want=$want_rc calls=$calls: $(tail -1 "$t/cout")"
+  fi
+}
+cov_case fail 1 member_fail           ""                  "coverage: failing workspace member test fails closed (no -p retry)"
+cov_case fail 1 anchored_decoy        ""                  "coverage: failing test printing anchored ^error: no library targets found fails closed"
+cov_case fail 1 midline_decoy         ""                  "coverage: mid-line 'error: no library targets found' without test lines fails closed (^ anchor)"
+cov_case fail 1 compile_err           ""                  "coverage: workspace compile/path-dep error fails closed (no -p retry)"
+cov_case fail 1 raw_exit_75           ""                  "coverage: raw exit 75 without scope error fails closed (no retry)"
+cov_case ok   3 bin_only              "--exclude ignored" "coverage: bin-only fallback works under CARGO_TERM_COLOR=always and omits TEST_ARGS on retries"
+grep -qF -- '--exclude ignored' <(head -1 "$t/clog") && ! grep -qF -- '--exclude ignored' <(tail -n +2 "$t/clog") \
+  && ok "coverage: TEST_ARGS passed on primary call only (not -p or bin-only retries)" || bad "coverage: TEST_ARGS leaked to fallback"
+cov_case ok   3 bin_only_pkg_mismatch ""                  "coverage: -p 'did not match' advances to bin-only fallback (no regression)"
+cov_case ok   2 virtual_ws            ""                  "coverage: -p fallback runs when cargo prints ^error: no library targets found with 0 tests"
+cov_case ok   1 pass                  "-- --nocapture"    "coverage: clean workspace run passes in 1 call"
+# Fail-closed checks for tee failure (cargo exits 0, tee exits 1) and mktemp failure.
+mkdir -p "$t/bin-tee-fail" "$t/bin-mktemp-fail"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$t/bin-tee-fail/tee"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$t/bin-mktemp-fail/mktemp"
+chmod +x "$t/bin-tee-fail/tee" "$t/bin-mktemp-fail/mktemp"
+: > "$t/clog"; rc=0
+PATH="$t/bin-tee-fail:$t/bin:$PATH" GITHUB_WORKSPACE="$t" TEST_SCOPE="--workspace --lib" REPO_NAME=bashrs \
+  STUB_MODE=pass STUB_LOG="$t/clog" bash -eo pipefail "$t/cov.sh" >"$t/cout" 2>&1 || rc=$?
+[ "$rc" -ne 0 ] && [ "$(wc -l < "$t/clog" | tr -d ' ')" -eq 1 ] \
+  && ok "coverage: tee failure while cargo exits 0 fails closed (rc=$rc calls=1)" || bad "coverage: tee failure did not fail closed (rc=$rc)"
+: > "$t/clog"; rc=0
+PATH="$t/bin-mktemp-fail:$t/bin:$PATH" GITHUB_WORKSPACE="$t" TEST_SCOPE="--workspace --lib" REPO_NAME=bashrs \
+  STUB_MODE=pass STUB_LOG="$t/clog" bash -eo pipefail "$t/cov.sh" >"$t/cout" 2>&1 || rc=$?
+[ "$rc" -ne 0 ] && [ "$(wc -l < "$t/clog" | tr -d ' ')" -eq 0 ] \
+  && ok "coverage: mktemp failure fails closed before running cargo (rc=$rc calls=0)" || bad "coverage: mktemp failure did not fail closed (rc=$rc)"
 exit $fail
