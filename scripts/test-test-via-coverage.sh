@@ -97,8 +97,9 @@ chmod +x "$t/bin/git" "$t/bin/cargo"
 cov_case() {
   local want_rc=$1 want_calls=$2 mode=$3 targs=$4 name=$5 rc=0 calls=0
   : > "$t/clog"
+  # Container jobs run `shell: sh -e {0}` (dash on Debian), so execute with `sh -e` verbatim.
   PATH="$t/bin:$PATH" CARGO_TERM_COLOR=always GITHUB_WORKSPACE="$t" TEST_SCOPE="--workspace --lib" REPO_NAME=bashrs TEST_ARGS="$targs" \
-    STUB_MODE="$mode" STUB_LOG="$t/clog" bash -eo pipefail "$t/cov.sh" >"$t/cout" 2>&1 || rc=$?
+    STUB_MODE="$mode" STUB_LOG="$t/clog" sh -e "$t/cov.sh" >"$t/cout" 2>&1 || rc=$?
   calls=$(wc -l < "$t/clog" | tr -d ' ')
   if { [ "$want_rc" = ok ] && [ "$rc" -eq 0 ]; } || { [ "$want_rc" = fail ] && [ "$rc" -ne 0 ]; }; then
     [ "$calls" -eq "$want_calls" ] && ok "$name (rc=$rc calls=$calls)" || bad "$name: calls=$calls want=$want_calls"
@@ -117,19 +118,98 @@ grep -qF -- '--exclude ignored' <(head -1 "$t/clog") && ! grep -qF -- '--exclude
 cov_case ok   3 bin_only_pkg_mismatch ""                  "coverage: -p 'did not match' advances to bin-only fallback (no regression)"
 cov_case ok   2 virtual_ws            ""                  "coverage: -p fallback runs when cargo prints ^error: no library targets found with 0 tests"
 cov_case ok   1 pass                  "-- --nocapture"    "coverage: clean workspace run passes in 1 call"
-# Fail-closed checks for tee failure (cargo exits 0, tee exits 1) and mktemp failure.
-mkdir -p "$t/bin-tee-fail" "$t/bin-mktemp-fail"
-printf '#!/usr/bin/env bash\nexit 1\n' > "$t/bin-tee-fail/tee"
-printf '#!/usr/bin/env bash\nexit 1\n' > "$t/bin-mktemp-fail/mktemp"
-chmod +x "$t/bin-tee-fail/tee" "$t/bin-mktemp-fail/mktemp"
+# Fail-closed checks for tee failure (drains stdin so cargo exits 0 without SIGPIPE) and mktemp failures (1st & 2nd).
+REAL_MKTEMP="$(command -v mktemp)"
+mkdir -p "$t/bin-tee-fail" "$t/bin-mktemp-fail" "$t/bin-mktemp2-fail"
+printf '#!/usr/bin/env sh\ncat >/dev/null\nexit 1\n' > "$t/bin-tee-fail/tee"
+printf '#!/usr/bin/env sh\nexit 1\n' > "$t/bin-mktemp-fail/mktemp"
+cat > "$t/bin-mktemp2-fail/mktemp" <<'MK2'
+#!/usr/bin/env sh
+n=$(cat "$MK_CNT" 2>/dev/null || echo 0); n=$((n + 1)); printf '%s\n' "$n" > "$MK_CNT"
+if [ "$n" -eq 1 ]; then
+  p="$("$REAL_MKTEMP" "$@")" || exit 1
+  printf '%s\n' "$p" > "$MK_LOG1"
+  printf '%s\n' "$p"
+else
+  exit 1
+fi
+MK2
+chmod +x "$t/bin-tee-fail/tee" "$t/bin-mktemp-fail/mktemp" "$t/bin-mktemp2-fail/mktemp"
 : > "$t/clog"; rc=0
 PATH="$t/bin-tee-fail:$t/bin:$PATH" GITHUB_WORKSPACE="$t" TEST_SCOPE="--workspace --lib" REPO_NAME=bashrs \
-  STUB_MODE=pass STUB_LOG="$t/clog" bash -eo pipefail "$t/cov.sh" >"$t/cout" 2>&1 || rc=$?
+  STUB_MODE=pass STUB_LOG="$t/clog" sh -e "$t/cov.sh" >"$t/cout" 2>&1 || rc=$?
 [ "$rc" -ne 0 ] && [ "$(wc -l < "$t/clog" | tr -d ' ')" -eq 1 ] \
-  && ok "coverage: tee failure while cargo exits 0 fails closed (rc=$rc calls=1)" || bad "coverage: tee failure did not fail closed (rc=$rc)"
+  && ok "coverage: tee failure while cargo exits 0 (drained stdin, no SIGPIPE) fails closed (rc=$rc calls=1)" \
+  || bad "coverage: tee failure did not fail closed (rc=$rc)"
 : > "$t/clog"; rc=0
 PATH="$t/bin-mktemp-fail:$t/bin:$PATH" GITHUB_WORKSPACE="$t" TEST_SCOPE="--workspace --lib" REPO_NAME=bashrs \
-  STUB_MODE=pass STUB_LOG="$t/clog" bash -eo pipefail "$t/cov.sh" >"$t/cout" 2>&1 || rc=$?
+  STUB_MODE=pass STUB_LOG="$t/clog" sh -e "$t/cov.sh" >"$t/cout" 2>&1 || rc=$?
 [ "$rc" -ne 0 ] && [ "$(wc -l < "$t/clog" | tr -d ' ')" -eq 0 ] \
-  && ok "coverage: mktemp failure fails closed before running cargo (rc=$rc calls=0)" || bad "coverage: mktemp failure did not fail closed (rc=$rc)"
+  && ok "coverage: mktemp failure (1st) fails closed before running cargo (rc=$rc calls=0)" \
+  || bad "coverage: mktemp failure (1st) did not fail closed (rc=$rc)"
+: > "$t/clog"; : > "$t/mkcnt"; : > "$t/mklog1"; rc=0
+PATH="$t/bin-mktemp2-fail:$t/bin:$PATH" REAL_MKTEMP="$REAL_MKTEMP" MK_CNT="$t/mkcnt" MK_LOG1="$t/mklog1" \
+  GITHUB_WORKSPACE="$t" TEST_SCOPE="--workspace --lib" REPO_NAME=bashrs \
+  STUB_MODE=pass STUB_LOG="$t/clog" sh -e "$t/cov.sh" >"$t/cout" 2>&1 || rc=$?
+mk1="$(cat "$t/mklog1")"
+[ "$rc" -ne 0 ] && [ "$(wc -l < "$t/clog" | tr -d ' ')" -eq 0 ] && [ "$(cat "$t/mkcnt")" -eq 2 ] && [ -n "$mk1" ] && [ ! -e "$mk1" ] \
+  && ok "coverage: mktemp failure (2nd) reached call 2, cleaned up 1st temp file, and failed closed (rc=$rc calls=0)" \
+  || bad "coverage: mktemp failure (2nd) check failed (rc=$rc mkcnt=$(cat "$t/mkcnt") mk1=$mk1)"
+# Fail-closed checks for non-numeric and failed/empty _rcf (cat wrapper intercepts ONLY $MK_RCF).
+REAL_CAT="$(command -v cat)"
+mkdir -p "$t/bin-rcf-bad" "$t/bin-rcf-fail"
+cat > "$t/bin-rcf-bad/mktemp" <<'MKR'
+#!/usr/bin/env sh
+n=$(cat "$MK_CNT" 2>/dev/null || echo 0); n=$((n + 1)); printf '%s\n' "$n" > "$MK_CNT"
+p="$("$REAL_MKTEMP" "$@")" || exit 1
+[ "$n" -eq 2 ] && printf '%s\n' "$p" > "$MK_RCF"
+printf '%s\n' "$p"
+MKR
+cp "$t/bin-rcf-bad/mktemp" "$t/bin-rcf-fail/mktemp"
+cat > "$t/bin-rcf-bad/cat" <<'CATB'
+#!/usr/bin/env sh
+if [ "${1:-}" = "$( "$REAL_CAT" "$MK_RCF" 2>/dev/null )" ]; then printf 'not-a-number\n'; exit 0; fi
+exec "$REAL_CAT" "$@"
+CATB
+cat > "$t/bin-rcf-fail/cat" <<'CATF'
+#!/usr/bin/env sh
+if [ "${1:-}" = "$( "$REAL_CAT" "$MK_RCF" 2>/dev/null )" ]; then exit 1; fi
+exec "$REAL_CAT" "$@"
+CATF
+chmod +x "$t/bin-rcf-bad/mktemp" "$t/bin-rcf-fail/mktemp" "$t/bin-rcf-bad/cat" "$t/bin-rcf-fail/cat"
+: > "$t/clog"; : > "$t/mkcnt"; : > "$t/mkrcf"; rc=0
+PATH="$t/bin-rcf-bad:$t/bin:$PATH" REAL_MKTEMP="$REAL_MKTEMP" REAL_CAT="$REAL_CAT" MK_CNT="$t/mkcnt" MK_RCF="$t/mkrcf" \
+  GITHUB_WORKSPACE="$t" TEST_SCOPE="--workspace --lib" REPO_NAME=bashrs \
+  STUB_MODE=pass STUB_LOG="$t/clog" sh -e "$t/cov.sh" >"$t/cout" 2>&1 || rc=$?
+[ "$rc" -ne 0 ] && [ "$(wc -l < "$t/clog" | tr -d ' ')" -eq 1 ] \
+  && grep -qF '::error::Coverage failed (exit 1)' "$t/cout" && ! grep -qF 'Illegal number' "$t/cout" \
+  && ok "coverage: non-numeric _rcf hits case guard cleanly (rc=$rc calls=1)" \
+  || bad "coverage: non-numeric _rcf did not hit case guard cleanly (rc=$rc: $(tail -2 "$t/cout"))"
+: > "$t/clog"; : > "$t/mkcnt"; : > "$t/mkrcf"; rc=0
+PATH="$t/bin-rcf-fail:$t/bin:$PATH" REAL_MKTEMP="$REAL_MKTEMP" REAL_CAT="$REAL_CAT" MK_CNT="$t/mkcnt" MK_RCF="$t/mkrcf" \
+  GITHUB_WORKSPACE="$t" TEST_SCOPE="--workspace --lib" REPO_NAME=bashrs \
+  STUB_MODE=pass STUB_LOG="$t/clog" sh -e "$t/cov.sh" >"$t/cout" 2>&1 || rc=$?
+[ "$rc" -ne 0 ] && [ "$(wc -l < "$t/clog" | tr -d ' ')" -eq 1 ] \
+  && grep -qF '::error::Coverage failed (exit 1)' "$t/cout" && ! grep -qF 'Illegal number' "$t/cout" \
+  && ok "coverage: failed/empty cat _rcf hits case guard cleanly (rc=$rc calls=1)" \
+  || bad "coverage: failed/empty cat _rcf did not hit case guard cleanly (rc=$rc: $(tail -2 "$t/cout"))"
+# Mutants on cov.sh: prove removing _tee_rc guard or case _rc guard breaks the corresponding check.
+sed 's/if \[ "\$_rc" -eq 0 \] && \[ "\$_tee_rc" -ne 0 \]; then/if false; then/' "$t/cov.sh" > "$t/cov_m_tee.sh"
+cmp -s "$t/cov_m_tee.sh" "$t/cov.sh" && bad "mutant M_COV_TEE did not apply" || {
+  : > "$t/clog"; rc=0
+  PATH="$t/bin-tee-fail:$t/bin:$PATH" GITHUB_WORKSPACE="$t" TEST_SCOPE="--workspace --lib" REPO_NAME=bashrs \
+    STUB_MODE=pass STUB_LOG="$t/clog" sh -e "$t/cov_m_tee.sh" >"$t/cout" 2>&1 || rc=$?
+  [ "$rc" -eq 0 ] && ok "mutant M_COV_TEE detected (removing _tee_rc guard flips tee_fail green)" \
+    || bad "mutant M_COV_TEE survived (rc=$rc)"
+}
+sed 's/'"''"'|\*\[!0-9\]\*) _rc=1 ;;/__disabled__) _rc=1 ;;/' "$t/cov.sh" > "$t/cov_m_case.sh"
+cmp -s "$t/cov_m_case.sh" "$t/cov.sh" && bad "mutant M_COV_CASE did not apply" || {
+  : > "$t/clog"; : > "$t/mkcnt"; : > "$t/mkrcf"; rc=0
+  PATH="$t/bin-rcf-bad:$t/bin:$PATH" REAL_MKTEMP="$REAL_MKTEMP" REAL_CAT="$REAL_CAT" MK_CNT="$t/mkcnt" MK_RCF="$t/mkrcf" \
+    GITHUB_WORKSPACE="$t" TEST_SCOPE="--workspace --lib" REPO_NAME=bashrs \
+    STUB_MODE=pass STUB_LOG="$t/clog" sh -e "$t/cov_m_case.sh" >"$t/cout" 2>&1 || rc=$?
+  ! grep -qF '::error::Coverage failed (exit 1)' "$t/cout" \
+    && ok "mutant M_COV_CASE detected (removing case guard loses Coverage failed (exit 1))" \
+    || bad "mutant M_COV_CASE survived"
+}
 exit $fail

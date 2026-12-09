@@ -1104,13 +1104,22 @@ jobs:
           # (running N tests / test result:), preserving bin-only and virtual-workspace fallbacks
           # (e.g., cohete, or repos whose package name differs from REPO_NAME) while failing closed
           # on any test failure, compile/path-dep error, or raw exit 75.
-          set -o pipefail
           run_scope() {
             _log="$(mktemp)" || { echo "::error::mktemp failed"; return 1; }
-            _rc=0
-            if ! CARGO_TERM_COLOR=never cargo "$@" 2>&1 | tee "$_log"; then
-              _rc=${PIPESTATUS[0]}
-              [ "$_rc" -eq 0 ] && _rc=1
+            _rcf="$(mktemp)" || { rm -f "$_log"; echo "::error::mktemp failed"; return 1; }
+            _tee_rc=0
+            (
+              _c=0
+              CARGO_TERM_COLOR=never cargo "$@" 2>&1 || _c=$?
+              printf '%s\n' "$_c" > "$_rcf"
+            ) | tee "$_log" || _tee_rc=$?
+            _rc="$(cat "$_rcf")" || _rc=""
+            rm -f "$_rcf"
+            case "$_rc" in
+              ''|*[!0-9]*) _rc=1 ;;
+            esac
+            if [ "$_rc" -eq 0 ] && [ "$_tee_rc" -ne 0 ]; then
+              _rc=1
             fi
             if [ "$_rc" -ne 0 ] \
                && grep -Eq '^error: (no library targets found|package ID specification .* did not match)' "$_log" \
