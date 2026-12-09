@@ -1099,24 +1099,30 @@ jobs:
           # FAIL-CLOSED (paiml/bashrs#651, mirrors paiml/bashrs#604): a narrower retry used to run
           # after ANY failure, so a failing lib test in a workspace member was retried on the root
           # package only and went green (even when test_via_coverage makes coverage the test verdict).
-          # Now a retry happens ONLY when cargo itself reports "error: no library targets found"
-          # (exit 75 here), meaning no test ran (e.g., virtual workspace or bin-only crate like cohete).
-          # A test failure exits 1 immediately with no narrower retry.
+          # Now a retry happens ONLY when cargo itself exits non-zero with "^error: no library targets
+          # found" AND emitted no test-execution lines (running N tests / test result:), meaning no
+          # test ran (e.g., virtual workspace or bin-only crate like cohete). Any real test failure
+          # or raw exit 75 exits 1 immediately with no narrower retry.
           run_scope() {
             _log="$(mktemp)" || { echo "::error::mktemp failed"; return 1; }
             _rc=0
-            cargo "$@" > "$_log" 2>&1 || _rc=$?
+            CARGO_TERM_COLOR=never cargo "$@" > "$_log" 2>&1 || _rc=$?
             cat "$_log"
-            if [ "$_rc" -ne 0 ] && grep -Eq '^error: no library targets found' "$_log"; then _rc=75; fi
+            if [ "$_rc" -ne 0 ] && grep -Eq '^error: no library targets found' "$_log" \
+               && ! grep -Eq '^(running [0-9]+ tests?|test result:)' "$_log"; then
+              _rc=75
+            elif [ "$_rc" -eq 75 ]; then
+              _rc=1
+            fi
             rm -f "$_log"
             return "$_rc"
           }
           rc=0; run_scope llvm-cov test $TEST_SCOPE --no-cfg-coverage --no-cfg-coverage-nightly --lcov --output-path lcov.info $TEST_ARGS || rc=$?
           if [ "$rc" -eq 75 ]; then
-            rc=0; run_scope llvm-cov test --lib --no-cfg-coverage --no-cfg-coverage-nightly -p "$REPO_NAME" --lcov --output-path lcov.info $TEST_ARGS || rc=$?
+            rc=0; run_scope llvm-cov test --lib --no-cfg-coverage --no-cfg-coverage-nightly -p "$REPO_NAME" --lcov --output-path lcov.info || rc=$?
           fi
           if [ "$rc" -eq 75 ]; then
-            rc=0; run_scope llvm-cov test --no-cfg-coverage --no-cfg-coverage-nightly --lcov --output-path lcov.info $TEST_ARGS || rc=$?
+            rc=0; run_scope llvm-cov test --no-cfg-coverage --no-cfg-coverage-nightly --lcov --output-path lcov.info || rc=$?
           fi
           if [ "$rc" -ne 0 ]; then
             echo "::error::Coverage failed (exit $rc) — a test failure is never retried on a narrower scope"

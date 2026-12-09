@@ -56,12 +56,20 @@ cat > "$t/bin/cargo" <<'CARGO_STUB'
 printf '%s\n' "$*" >> "$STUB_LOG"
 case "${STUB_MODE:-}" in
   member_fail)
-    if [[ " $* " == *" --workspace "* ]]; then echo "test result: FAILED. 1 failed (bashrs-oracle)"; exit 101; fi
+    if [[ " $* " == *" --workspace "* ]]; then echo "running 1 test"; echo "test result: FAILED. 1 failed (bashrs-oracle)"; exit 101; fi
     echo "test result: ok. 10 passed (bashrs)"; exit 0 ;;
-  stdout_decoy)
-    if [[ " $* " == *" --workspace "* ]]; then echo 'assertion failed: expected "no library targets found"'; exit 101; fi
+  anchored_decoy)
+    if [[ " $* " == *" --workspace "* ]]; then
+      echo "running 1 test"
+      echo "error: no library targets found"
+      echo "test result: FAILED. 1 failed"
+      exit 101
+    fi
     echo "test result: ok."; exit 0 ;;
+  raw_exit_75)
+    echo "cargo exited 75 without no-lib error"; exit 75 ;;
   bin_only)
+    if [[ "${CARGO_TERM_COLOR:-}" != "never" ]]; then echo "expected CARGO_TERM_COLOR=never"; exit 2; fi
     if [[ " $* " == *" --lib "* ]]; then echo "error: no library targets found in package cohete"; exit 101; fi
     echo "test result: ok. (bin-only)"; exit 0 ;;
   virtual_ws)
@@ -74,10 +82,10 @@ esac
 CARGO_STUB
 chmod +x "$t/bin/git" "$t/bin/cargo"
 cov_case() {
-  local want_rc=$1 want_calls=$2 mode=$3 name=$4 rc=0 calls=0
+  local want_rc=$1 want_calls=$2 mode=$3 targs=$4 name=$5 rc=0 calls=0
   : > "$t/clog"
-  PATH="$t/bin:$PATH" GITHUB_WORKSPACE="$t" TEST_SCOPE="--workspace --lib" REPO_NAME=bashrs TEST_ARGS="" \
-    STUB_MODE="$mode" STUB_LOG="$t/clog" bash "$t/cov.sh" >"$t/cout" 2>&1 || rc=$?
+  PATH="$t/bin:$PATH" CARGO_TERM_COLOR=always GITHUB_WORKSPACE="$t" TEST_SCOPE="--workspace --lib" REPO_NAME=bashrs TEST_ARGS="$targs" \
+    STUB_MODE="$mode" STUB_LOG="$t/clog" bash -eo pipefail "$t/cov.sh" >"$t/cout" 2>&1 || rc=$?
   calls=$(wc -l < "$t/clog" | tr -d ' ')
   if { [ "$want_rc" = ok ] && [ "$rc" -eq 0 ]; } || { [ "$want_rc" = fail ] && [ "$rc" -ne 0 ]; }; then
     [ "$calls" -eq "$want_calls" ] && ok "$name (rc=$rc calls=$calls)" || bad "$name: calls=$calls want=$want_calls"
@@ -85,9 +93,12 @@ cov_case() {
     bad "$name: rc=$rc want=$want_rc calls=$calls: $(tail -1 "$t/cout")"
   fi
 }
-cov_case fail 1 member_fail  "coverage: failing workspace member test fails closed (no -p retry)"
-cov_case fail 1 stdout_decoy "coverage: test stdout mentioning 'no library targets found' fails closed"
-cov_case ok   3 bin_only     "coverage: bin-only repo falls back when cargo prints ^error: no library targets found"
-cov_case ok   2 virtual_ws   "coverage: -p fallback runs when cargo prints ^error: no library targets found"
-cov_case ok   1 pass         "coverage: clean workspace run passes in 1 call"
+cov_case fail 1 member_fail    ""                  "coverage: failing workspace member test fails closed (no -p retry)"
+cov_case fail 1 anchored_decoy ""                  "coverage: failing test printing anchored ^error: no library targets found fails closed"
+cov_case fail 1 raw_exit_75    ""                  "coverage: raw exit 75 without no-lib error fails closed (no retry)"
+cov_case ok   3 bin_only       "--exclude ignored" "coverage: bin-only fallback works under CARGO_TERM_COLOR=always and omits TEST_ARGS on retries"
+grep -qF -- '--exclude ignored' <(head -1 "$t/clog") && ! grep -qF -- '--exclude ignored' <(tail -n +2 "$t/clog") \
+  && ok "coverage: TEST_ARGS passed on primary call only (not -p or bin-only retries)" || bad "coverage: TEST_ARGS leaked to fallback"
+cov_case ok   2 virtual_ws     ""                  "coverage: -p fallback runs when cargo prints ^error: no library targets found with 0 tests"
+cov_case ok   1 pass           "-- --nocapture"    "coverage: clean workspace run passes in 1 call"
 exit $fail
