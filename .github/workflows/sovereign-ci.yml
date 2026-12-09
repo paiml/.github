@@ -1115,9 +1115,10 @@ jobs:
             ) | tee "$_log" || _tee_rc=$?
             _rc="$(cat "$_rcf")" || _rc=""
             rm -f "$_rcf"
-            if [ -z "$_rc" ]; then
-              _rc=1
-            elif [ "$_rc" -eq 0 ] && [ "$_tee_rc" -ne 0 ]; then
+            case "$_rc" in
+              ''|*[!0-9]*) _rc=1 ;;
+            esac
+            if [ "$_rc" -eq 0 ] && [ "$_tee_rc" -ne 0 ]; then
               _rc=1
             fi
             if [ "$_rc" -ne 0 ] \

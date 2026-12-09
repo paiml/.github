@@ -118,29 +118,41 @@ grep -qF -- '--exclude ignored' <(head -1 "$t/clog") && ! grep -qF -- '--exclude
 cov_case ok   3 bin_only_pkg_mismatch ""                  "coverage: -p 'did not match' advances to bin-only fallback (no regression)"
 cov_case ok   2 virtual_ws            ""                  "coverage: -p fallback runs when cargo prints ^error: no library targets found with 0 tests"
 cov_case ok   1 pass                  "-- --nocapture"    "coverage: clean workspace run passes in 1 call"
-# Fail-closed checks for tee failure (cargo exits 0, tee exits 1) and mktemp failures (1st and 2nd calls).
+# Fail-closed checks for tee failure (drains stdin so cargo exits 0 without SIGPIPE) and mktemp failures (1st & 2nd).
+REAL_MKTEMP="$(command -v mktemp)"
 mkdir -p "$t/bin-tee-fail" "$t/bin-mktemp-fail" "$t/bin-mktemp2-fail"
-printf '#!/usr/bin/env bash\nexit 1\n' > "$t/bin-tee-fail/tee"
-printf '#!/usr/bin/env bash\nexit 1\n' > "$t/bin-mktemp-fail/mktemp"
+printf '#!/usr/bin/env sh\ncat >/dev/null\nexit 1\n' > "$t/bin-tee-fail/tee"
+printf '#!/usr/bin/env sh\nexit 1\n' > "$t/bin-mktemp-fail/mktemp"
 cat > "$t/bin-mktemp2-fail/mktemp" <<'MK2'
-#!/usr/bin/env bash
-n=$(cat "$MK_CNT" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$MK_CNT"
-if [ "$n" -eq 1 ]; then /usr/bin/mktemp "$@"; else exit 1; fi
+#!/usr/bin/env sh
+n=$(cat "$MK_CNT" 2>/dev/null || echo 0); n=$((n + 1)); printf '%s\n' "$n" > "$MK_CNT"
+if [ "$n" -eq 1 ]; then
+  p="$("$REAL_MKTEMP" "$@")" || exit 1
+  printf '%s\n' "$p" > "$MK_LOG1"
+  printf '%s\n' "$p"
+else
+  exit 1
+fi
 MK2
 chmod +x "$t/bin-tee-fail/tee" "$t/bin-mktemp-fail/mktemp" "$t/bin-mktemp2-fail/mktemp"
 : > "$t/clog"; rc=0
 PATH="$t/bin-tee-fail:$t/bin:$PATH" GITHUB_WORKSPACE="$t" TEST_SCOPE="--workspace --lib" REPO_NAME=bashrs \
   STUB_MODE=pass STUB_LOG="$t/clog" sh -e "$t/cov.sh" >"$t/cout" 2>&1 || rc=$?
 [ "$rc" -ne 0 ] && [ "$(wc -l < "$t/clog" | tr -d ' ')" -eq 1 ] \
-  && ok "coverage: tee failure while cargo exits 0 fails closed (rc=$rc calls=1)" || bad "coverage: tee failure did not fail closed (rc=$rc)"
+  && ok "coverage: tee failure while cargo exits 0 (drained stdin, no SIGPIPE) fails closed (rc=$rc calls=1)" \
+  || bad "coverage: tee failure did not fail closed (rc=$rc)"
 : > "$t/clog"; rc=0
 PATH="$t/bin-mktemp-fail:$t/bin:$PATH" GITHUB_WORKSPACE="$t" TEST_SCOPE="--workspace --lib" REPO_NAME=bashrs \
   STUB_MODE=pass STUB_LOG="$t/clog" sh -e "$t/cov.sh" >"$t/cout" 2>&1 || rc=$?
 [ "$rc" -ne 0 ] && [ "$(wc -l < "$t/clog" | tr -d ' ')" -eq 0 ] \
-  && ok "coverage: mktemp failure (1st) fails closed before running cargo (rc=$rc calls=0)" || bad "coverage: mktemp failure (1st) did not fail closed (rc=$rc)"
-: > "$t/clog"; : > "$t/mkcnt"; rc=0
-PATH="$t/bin-mktemp2-fail:$t/bin:$PATH" MK_CNT="$t/mkcnt" GITHUB_WORKSPACE="$t" TEST_SCOPE="--workspace --lib" REPO_NAME=bashrs \
+  && ok "coverage: mktemp failure (1st) fails closed before running cargo (rc=$rc calls=0)" \
+  || bad "coverage: mktemp failure (1st) did not fail closed (rc=$rc)"
+: > "$t/clog"; : > "$t/mkcnt"; : > "$t/mklog1"; rc=0
+PATH="$t/bin-mktemp2-fail:$t/bin:$PATH" REAL_MKTEMP="$REAL_MKTEMP" MK_CNT="$t/mkcnt" MK_LOG1="$t/mklog1" \
+  GITHUB_WORKSPACE="$t" TEST_SCOPE="--workspace --lib" REPO_NAME=bashrs \
   STUB_MODE=pass STUB_LOG="$t/clog" sh -e "$t/cov.sh" >"$t/cout" 2>&1 || rc=$?
-[ "$rc" -ne 0 ] && [ "$(wc -l < "$t/clog" | tr -d ' ')" -eq 0 ] \
-  && ok "coverage: mktemp failure (2nd) fails closed before running cargo (rc=$rc calls=0)" || bad "coverage: mktemp failure (2nd) did not fail closed (rc=$rc)"
+mk1="$(cat "$t/mklog1")"
+[ "$rc" -ne 0 ] && [ "$(wc -l < "$t/clog" | tr -d ' ')" -eq 0 ] && [ "$(cat "$t/mkcnt")" -eq 2 ] && [ -n "$mk1" ] && [ ! -e "$mk1" ] \
+  && ok "coverage: mktemp failure (2nd) reached call 2, cleaned up 1st temp file, and failed closed (rc=$rc calls=0)" \
+  || bad "coverage: mktemp failure (2nd) check failed (rc=$rc mkcnt=$(cat "$t/mkcnt") mk1=$mk1)"
 exit $fail
