@@ -155,4 +155,21 @@ mk1="$(cat "$t/mklog1")"
 [ "$rc" -ne 0 ] && [ "$(wc -l < "$t/clog" | tr -d ' ')" -eq 0 ] && [ "$(cat "$t/mkcnt")" -eq 2 ] && [ -n "$mk1" ] && [ ! -e "$mk1" ] \
   && ok "coverage: mktemp failure (2nd) reached call 2, cleaned up 1st temp file, and failed closed (rc=$rc calls=0)" \
   || bad "coverage: mktemp failure (2nd) check failed (rc=$rc mkcnt=$(cat "$t/mkcnt") mk1=$mk1)"
+# Fail-closed check for empty or non-numeric _rc (case "$_rc" in ''|*[!0-9]*) _rc=1).
+mkdir -p "$t/bin-cat-bad" "$t/bin-cat-empty"
+printf '#!/usr/bin/env sh\nprintf "not-a-number\\n"\n' > "$t/bin-cat-bad/cat"
+printf '#!/usr/bin/env sh\nexit 1\n' > "$t/bin-cat-empty/cat"
+chmod +x "$t/bin-cat-bad/cat" "$t/bin-cat-empty/cat"
+: > "$t/clog"; rc=0
+PATH="$t/bin-cat-bad:$t/bin:$PATH" GITHUB_WORKSPACE="$t" TEST_SCOPE="--workspace --lib" REPO_NAME=bashrs \
+  STUB_MODE=pass STUB_LOG="$t/clog" sh -e "$t/cov.sh" >"$t/cout" 2>&1 || rc=$?
+[ "$rc" -ne 0 ] && [ "$(wc -l < "$t/clog" | tr -d ' ')" -eq 1 ] \
+  && ok "coverage: non-numeric _rcf fails closed (rc=$rc calls=1)" \
+  || bad "coverage: non-numeric _rcf did not fail closed (rc=$rc)"
+: > "$t/clog"; rc=0
+PATH="$t/bin-cat-empty:$t/bin:$PATH" GITHUB_WORKSPACE="$t" TEST_SCOPE="--workspace --lib" REPO_NAME=bashrs \
+  STUB_MODE=pass STUB_LOG="$t/clog" sh -e "$t/cov.sh" >"$t/cout" 2>&1 || rc=$?
+[ "$rc" -ne 0 ] && [ "$(wc -l < "$t/clog" | tr -d ' ')" -eq 1 ] \
+  && ok "coverage: failed/empty cat _rcf fails closed (rc=$rc calls=1)" \
+  || bad "coverage: failed/empty cat _rcf did not fail closed (rc=$rc)"
 exit $fail
