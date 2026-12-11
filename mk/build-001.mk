@@ -52,7 +52,9 @@ B1_SEMVER_CMD ?= cargo semver-checks check-release --workspace
 # dependents cannot be seen with --no-deps); any dependency named like a member is an edge (so [patch] to a member counts).
 # The output is never empty; a failure exits non-zero and prints nothing.
 # CONTRACT: this is a speed-up for local runs on conventional layouts, never a gate. NOT seen: symlinks between crates,
-# include!/include_str! across crate dirs, build.rs reads outside the crate. `make test` is the full run and the CI gate
+# include!/include_str! across crate dirs, build.rs reads outside the crate, and dependents reached only through a crate
+# outside the workspace (including a [patch] that points outside the repo and depends back on a member). `check` lints
+# the directly changed packages only; test-fast also runs their dependents. `make test` is the full run and the CI gate
 # is unchanged by this file.
 define B1_AFFECTED_SH
 set -eu
