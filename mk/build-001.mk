@@ -54,7 +54,7 @@ command -v jq >/dev/null 2>&1 || { echo "build-001: jq is required" >&2; exit 1;
 meta=$$(cargo metadata --no-deps --format-version 1) || { echo "build-001: cargo metadata failed" >&2; exit 1; }
 if [ -n "$${B1_CHANGED_FILES+x}" ]; then files=$$B1_CHANGED_FILES
 elif mb=$$(git merge-base HEAD "$$base" 2>/dev/null); then
-  files=$$( { git -c core.quotepath=off diff --name-only --no-renames "$$mb"; git -c core.quotepath=off ls-files --others --exclude-standard; } )
+  files=$$( { git -c core.quotepath=off diff --name-only --relative --no-renames "$$mb"; git -c core.quotepath=off ls-files --others --exclude-standard; } )
 else
   echo "build-001: no merge base with $$base, selecting the whole workspace" >&2
   files="<no-merge-base>"
