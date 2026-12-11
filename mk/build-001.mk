@@ -55,7 +55,8 @@ command -v jq >/dev/null 2>&1 || { echo "build-001: jq is required" >&2; exit 1;
 meta=$$(cargo metadata --no-deps --format-version 1) || { echo "build-001: cargo metadata failed" >&2; exit 1; }
 if [ -n "$${B1_CHANGED_FILES+x}" ]; then files=$$B1_CHANGED_FILES
 elif mb=$$(git merge-base HEAD "$$base" 2>/dev/null); then
-  pre=$$(git rev-parse --show-prefix); top=$$(git rev-parse --show-toplevel)
+  top=$$(git rev-parse --show-toplevel); wr=$$(printf '%s' "$$meta" | jq -r .workspace_root)
+  case $$wr in "$$top") pre="" ;; "$$top"/*) pre="$${wr#"$$top"/}/" ;; *) pre="<outside-the-repo>/" ;; esac
   files=$$( { git -C "$$top" -c core.quotepath=off diff --name-only --no-renames "$$mb"; git -C "$$top" -c core.quotepath=off ls-files --others --exclude-standard; } \
     | while IFS= read -r p; do case $$p in "$$pre"*) printf '%s\n' "$${p#"$$pre"}";; *) printf '../%s\n' "$$p";; esac; done )
 else
