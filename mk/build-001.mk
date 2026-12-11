@@ -47,7 +47,8 @@ B1_SEMVER_CMD ?= cargo semver-checks check-release --workspace
 # contains it; a root package owns only src/ tests/ examples/ benches/. A path owned by no package, a contract,
 # shape, shader or notebook path in ANY directory, a changed path outside the workspace dir (workspace in a git
 # subdirectory), no changed path at all, or no merge base, selects the whole
-# workspace. The output is never empty; a failure exits non-zero with a message and prints nothing.
+# workspace. The rdeps modes also select the whole workspace when a member has a path dependency that is not a member
+# (its dependents cannot be seen with --no-deps). The output is never empty; a failure exits non-zero and prints nothing.
 define B1_AFFECTED_SH
 set -eu
 mode=$$1; base=$$2
@@ -70,14 +71,15 @@ printf '%s' "$$meta" | jq -r --arg mode "$$mode" --arg files "$$files" '
     | sort_by(.dir | length) | last | .name;
   .workspace_root as $$root
   | [ .packages[] | { name: .name,
-        dir: (.manifest_path | sub("/Cargo.toml$$"; "") | ltrimstr($$root) | ltrimstr("/")),
+        dir: (.manifest_path | sub("/Cargo.toml$$"; "") | if . == $$root then "" elif startswith($$root + "/") then .[($$root | length) + 1:] else "../" + . end),
         deps: [ .dependencies[] | select(.source == null) | .name ] } ] as $$pk
   | ($$pk | map(.name) | unique) as $$all
+  | any($$pk[].deps[]; . as $$x | ($$all | index($$x)) == null) as $$ext
   | ($$files | split("\n") | map(select(length > 0))) as $$fs
   | ($$fs | length == 0 or any(.[]; owner(.; $$pk) == null or test("(^|/)(contracts?|shapes?|shaders?)/") or test("[.](ipynb|wgsl|glsl|hlsl|spv|comp|vert|frag)$$"))) as $$whole
   | (if $$whole then $$all else [ $$fs[] | owner(.; $$pk) ] | unique end) as $$d
   | (if ($$mode | startswith("rdeps"))
-       then reduce range(0; $$all | length) as $$_ ($$d; . as $$c | ($$c + [ $$pk[] | select(any(.deps[]; . as $$x | any($$c[]; . == $$x))) | .name ]) | unique)
+       then (if $$ext then $$all else reduce range(0; $$all | length) as $$_ ($$d; . as $$c | ($$c + [ $$pk[] | select(any(.deps[]; . as $$x | any($$c[]; . == $$x))) | .name ]) | unique) end)
        else $$d end) as $$set
   | if ($$mode | endswith("flags"))
       then (if ($$set | length) == ($$all | length) then "--workspace" else ($$set | map("-p " + .) | join(" ")) end)
