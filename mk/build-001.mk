@@ -23,7 +23,7 @@
 #   B1_CLEAN_ROOM_CMD clean-room-p1 (default: $(MAKE) clean-room-p1)
 #   B1_PUBLISH_CMD   publish dry run (default: cargo publish --dry-run --workspace)
 #   B1_SEMVER_CMD    semver check (default: cargo semver-checks check-release --workspace)
-#   B1_CHANGED_FILES newline list of changed paths; when SET (even empty) it replaces git (tests, CI)
+#   B1_CHANGED_FILES newline list of changed paths; when SET (even empty) it replaces git (tests, CI); env or command line only, a Makefile assignment must `export` it
 
 ifndef B1_LOADED
 B1_LOADED := 1
@@ -45,7 +45,8 @@ B1_SEMVER_CMD ?= cargo semver-checks check-release --workspace
 # The affected-set program. POSIX sh plus jq. `$$` is make escaping: the shell and jq see a single `$`.
 # Modes: names | flags | rdeps-names | rdeps-flags. A path is owned by the package with the longest directory that
 # contains it; a root package owns only src/ tests/ examples/ benches/. A path owned by no package, a contract,
-# shape, shader or notebook path in ANY directory, no changed path at all, or no merge base, selects the whole
+# shape, shader or notebook path in ANY directory, a changed path outside the workspace dir (workspace in a git
+# subdirectory), no changed path at all, or no merge base, selects the whole
 # workspace. The output is never empty; a failure exits non-zero with a message and prints nothing.
 define B1_AFFECTED_SH
 set -eu
@@ -54,7 +55,9 @@ command -v jq >/dev/null 2>&1 || { echo "build-001: jq is required" >&2; exit 1;
 meta=$$(cargo metadata --no-deps --format-version 1) || { echo "build-001: cargo metadata failed" >&2; exit 1; }
 if [ -n "$${B1_CHANGED_FILES+x}" ]; then files=$$B1_CHANGED_FILES
 elif mb=$$(git merge-base HEAD "$$base" 2>/dev/null); then
-  files=$$( { git -c core.quotepath=off diff --name-only --relative --no-renames "$$mb"; git -c core.quotepath=off ls-files --others --exclude-standard; } )
+  pre=$$(git rev-parse --show-prefix); top=$$(git rev-parse --show-toplevel)
+  files=$$( { git -C "$$top" -c core.quotepath=off diff --name-only --no-renames "$$mb"; git -C "$$top" -c core.quotepath=off ls-files --others --exclude-standard; } \
+    | while IFS= read -r p; do case $$p in "$$pre"*) printf '%s\n' "$${p#"$$pre"}";; *) printf '../%s\n' "$$p";; esac; done )
 else
   echo "build-001: no merge base with $$base, selecting the whole workspace" >&2
   files="<no-merge-base>"
@@ -70,7 +73,7 @@ printf '%s' "$$meta" | jq -r --arg mode "$$mode" --arg files "$$files" '
         deps: [ .dependencies[] | select(.source == null) | .name ] } ] as $$pk
   | ($$pk | map(.name) | unique) as $$all
   | ($$files | split("\n") | map(select(length > 0))) as $$fs
-  | ($$fs | length == 0 or any(.[]; owner(.; $$pk) == null or test("(^|/)(contracts|shapes?|shaders?)/") or test("[.](ipynb|wgsl|glsl|hlsl|spv|comp|vert|frag)$$"))) as $$whole
+  | ($$fs | length == 0 or any(.[]; owner(.; $$pk) == null or test("(^|/)(contracts?|shapes?|shaders?)/") or test("[.](ipynb|wgsl|glsl|hlsl|spv|comp|vert|frag)$$"))) as $$whole
   | (if $$whole then $$all else [ $$fs[] | owner(.; $$pk) ] | unique end) as $$d
   | (if ($$mode | startswith("rdeps"))
        then reduce range(0; $$all | length) as $$_ ($$d; . as $$c | ($$c + [ $$pk[] | select(any(.deps[]; . as $$x | any($$c[]; . == $$x))) | .name ]) | unique)
