@@ -181,7 +181,7 @@ mutant "contract class dropped" "(contracts?|shapes?|shaders?)" "(shapes?|shader
 mutant "singular contract dropped" "(contracts?|shapes?|shaders?)" "(contracts|shapes?|shaders?)"
 mutant "shader extension class dropped" "ipynb|wgsl|glsl|hlsl|spv|comp|vert|frag" "ipynb"
 mutant "root package owns everything" "^(src|tests|examples|benches)/" ""
-mutant "empty change set stays empty" "(\$\$fs | length == 0 or " "(false or "
+mutant "empty change set stays empty" "(\$\$fs | length == 0 or " "(\$\$fs | false or "
 mutant "reverse deps off" "startswith(\"rdeps\")" "startswith(\"zzz\")"
 mutant "default goal not restored" ".DEFAULT_GOAL := \$(_B1_GOAL)" ""
 mutant "untracked files ignored" "; git -C \"\$\$top\" -c core.quotepath=off ls-files --others --exclude-standard" ""
