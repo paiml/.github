@@ -170,7 +170,7 @@ QUIET=1
 src=$(cat "$MK")
 mutant() { # mutant <name> <old> <new>
   local m=$R/mutant.mk
-  case "$src" in *"$2"*) ;; *) echo "FAIL mutant $1: pattern absent from the include"; sf=$((sf + 1)); return ;; esac
+  case "$src" in *"$2"*) ;; *) echo "FAIL mutant $1: pattern absent from the include"; real_f=$((real_f + 1)); return ;; esac
   printf '%s\n' "${src/"$2"/$3}" > "$m"
   sf=0; suite "$m" "m$mi" >/dev/null; mi=$((mi + 1))
   if [ "$sf" -gt 0 ]; then echo "PASS mutant $1 killed ($sf checks red)"; else echo "FAIL mutant $1 survived"; real_f=$((real_f + 1)); fi
