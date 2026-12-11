@@ -47,8 +47,13 @@ B1_SEMVER_CMD ?= cargo semver-checks check-release --workspace
 # contains it; a root package owns only src/ tests/ examples/ benches/. A path owned by no package, a contract,
 # shape, shader or notebook path in ANY directory, a changed path outside the workspace dir (workspace in a git
 # subdirectory), no changed path at all, or no merge base, selects the whole
-# workspace. The rdeps modes also select the whole workspace when a member has a path dependency that is not a member
-# (its dependents cannot be seen with --no-deps). The output is never empty; a failure exits non-zero and prints nothing.
+# workspace, and so does a package with a target whose source file lies outside its own directory ([lib] path = "../x").
+# The rdeps modes also select the whole workspace when a member has a path dependency that is not a member (its
+# dependents cannot be seen with --no-deps); any dependency named like a member is an edge (so [patch] to a member counts).
+# The output is never empty; a failure exits non-zero and prints nothing.
+# CONTRACT: this is a speed-up for local runs on conventional layouts, never a gate. NOT seen: symlinks between crates,
+# include!/include_str! across crate dirs, build.rs reads outside the crate. `make test` is the full run and the CI gate
+# is unchanged by this file.
 define B1_AFFECTED_SH
 set -eu
 mode=$$1; base=$$2
@@ -72,11 +77,13 @@ printf '%s' "$$meta" | jq -r --arg mode "$$mode" --arg files "$$files" '
   .workspace_root as $$root
   | [ .packages[] | { name: .name,
         dir: (.manifest_path | sub("/Cargo.toml$$"; "") | if . == $$root then "" elif startswith($$root + "/") then .[($$root | length) + 1:] else "../" + . end),
-        deps: [ .dependencies[] | select(.source == null) | .name ] } ] as $$pk
+        deps: [ .dependencies[] | .name ],
+        pdeps: [ .dependencies[] | select(.source == null) | .name ],
+        odd: ((.manifest_path | sub("/Cargo.toml$$"; "")) as $$p | any(.targets[].src_path; (startswith($$p + "/") | not) or contains("/../"))) } ] as $$pk
   | ($$pk | map(.name) | unique) as $$all
-  | any($$pk[].deps[]; . as $$x | ($$all | index($$x)) == null) as $$ext
+  | any($$pk[].pdeps[]; . as $$x | ($$all | index($$x)) == null) as $$ext
   | ($$files | split("\n") | map(select(length > 0))) as $$fs
-  | ($$fs | length == 0 or any(.[]; owner(.; $$pk) == null or test("(^|/)(contracts?|shapes?|shaders?)/") or test("[.](ipynb|wgsl|glsl|hlsl|spv|comp|vert|frag)$$"))) as $$whole
+  | ($$fs | length == 0 or any($$pk[]; .odd) or any(.[]; owner(.; $$pk) == null or test("(^|/)(contracts?|shapes?|shaders?)/") or test("[.](ipynb|wgsl|glsl|hlsl|spv|comp|vert|frag)$$"))) as $$whole
   | (if $$whole then $$all else [ $$fs[] | owner(.; $$pk) ] | unique end) as $$d
   | (if ($$mode | startswith("rdeps"))
        then (if $$ext then $$all else reduce range(0; $$all | length) as $$_ ($$d; . as $$c | ($$c + [ $$pk[] | select(any(.deps[]; . as $$x | any($$c[]; . == $$x))) | .name ]) | unique) end)
