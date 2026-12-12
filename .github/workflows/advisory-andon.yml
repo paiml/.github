@@ -1,22 +1,27 @@
 name: Advisory andon
 
-# ADV-001 (paiml/infra#3648), ported from aprender's advisory-andon.yml (PMAT-5792).
-# The other half of the diff-only advisory gate in sovereign-ci.yml: PRs fail only on the
-# advisories they introduce, so an advisory published against a crate ALREADY on main is
-# caught HERE, on a schedule, as one ticket per finding -- never as a red PR, a red main or
-# a merge freeze. This is the one place that reads the LATEST advisory-db: it is a detector,
-# not a gate, so a live fetch cannot stop anyone's build.
+# R357 §2 / FS-1736 (supersedes ADV-001 per-advisory tickets).
+# The scheduled half of the R357 Rust advisory gate: PRs fail only on the advisories their
+# own Cargo.lock diff introduces, and main warns (exit 0). Advisories on the default branch
+# are tracked HERE, on a schedule, in ONE rolling tracker issue per repo:
+#   title: "ADVISORY ANDON: <repo> rustsec tracker"
+#   label: advisory-andon
+#   body:  links "Part of #<master>" when master_issue is set; ZERO bare per-advisory tickets.
+# New (RUSTSEC-id|crate@version) findings not yet recorded in the open tracker body/comments
+# are posted as ONE deduplicated comment with exact `cargo update -p <crate>` commands.
 #
 # Caller (one file per repo; schedule + dispatch only, never pull_request / merge_group):
-#   on: { schedule: [{ cron: '17 */2 * * *' }], workflow_dispatch: {} }
+#   on: { schedule: [{ cron: '23 4 * * *' }], workflow_dispatch: {} }
 #   permissions: { contents: read, issues: write }
 #   jobs:
 #     andon:
-#       uses: paiml/.github/.github/workflows/advisory-andon.yml@<sha>
+#       uses: paiml/.github/.github/workflows/advisory-andon.yml@<40-hex-sha>
+#       with:
+#         gate_ref: <40-hex-sha>
+#         manifest_path: Cargo.toml
+#         master_issue: '#123'
 #
-# Each finding "RUSTSEC-id|crate@version" gets ONE open issue titled
-# "ADVISORY ANDON: <key>", labelled advisory-andon; an existing open issue is left alone.
-# Fails closed: a scan that cannot be read is red on this scheduled lane only.
+# Zero advisory-id allowlists, zero --skip, zero `|| true`. Fails closed (exit 75).
 
 on:
   workflow_call:
@@ -25,6 +30,20 @@ on:
         description: JSON array of runner labels (same default as sovereign-ci.yml).
         required: false
         default: '["self-hosted","clean-room"]'
+        type: string
+      gate_ref:
+        description: Pinned 40-hex commit SHA of paiml/.github matching the caller's @<sha> pin.
+        required: true
+        type: string
+      manifest_path:
+        description: Path to Cargo.toml (default Cargo.toml; e.g. arbiter/Cargo.toml for infra).
+        required: false
+        default: Cargo.toml
+        type: string
+      master_issue:
+        description: Optional master tracking issue reference (e.g. '#123' or 'paiml/infra#123').
+        required: false
+        default: ''
         type: string
 
 permissions:
@@ -38,49 +57,83 @@ jobs:
     runs-on: ${{ fromJSON(inputs.runs_on) }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Checkout target repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Scan the default branch against the latest advisory-db and ticket each finding
+
+      - name: Verify gate_ref is a pinned 40-hex commit SHA
+        shell: bash
+        env:
+          GATE_REF: ${{ inputs.gate_ref }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$GATE_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            printf 'COULD-NOT-CHECK: inputs.gate_ref must be a 40-hex commit SHA, got: %s\n' "$GATE_REF" >&2
+            exit 75
+          fi
+
+      - name: Checkout shared andon script (paiml/.github)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: paiml/.github
+          ref: ${{ inputs.gate_ref }}
+          path: .paiml-dot-github
+          persist-credentials: false
+
+      - name: Verify shared andon script SHA-256 matches reviewed workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXPECTED_ANDON_SHA256="f9e8293afa0f715e019cf5edd10cf2ef7af7908055a60b8f62f972a9b16d5fa4"
+          ACTUAL_ANDON_SHA256=$(sha256sum .paiml-dot-github/scripts/rust-advisory-andon.sh | awk '{print $1}')
+          if [ "$ACTUAL_ANDON_SHA256" != "$EXPECTED_ANDON_SHA256" ]; then
+            printf 'COULD-NOT-CHECK: rust-advisory-andon.sh SHA-256 mismatch (got %s, want %s)\n' "$ACTUAL_ANDON_SHA256" "$EXPECTED_ANDON_SHA256" >&2
+            exit 75
+          fi
+
+      # Runs OUTSIDE the checkout: the repo's rust-toolchain file and .cargo/config are discovered from
+      # the working directory, so they must not choose the cargo that installs or reports cargo-deny.
+      # cargo-deny is then called by absolute path, never as the `deny` subcommand of cargo.
+      - name: Ensure cargo-deny 0.19.0 is installed
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          DENY_BIN="$RUNNER_TOOL_CACHE/cargo-home-security/bin/cargo-deny"
+          cur_ver=""
+          if [ -x "$DENY_BIN" ] && cur_ver=$("$DENY_BIN" --version 2>/dev/null); then
+            :
+          else
+            cur_ver=""
+          fi
+          if [ "$cur_ver" != "cargo-deny 0.19.0" ]; then
+            cargo install cargo-deny --version 0.19.0 --locked --force --root "$RUNNER_TOOL_CACHE/cargo-home-security"
+          fi
+          ver=$("$DENY_BIN" --version)
+          printf '%s\n' "$ver"
+          [ "$ver" = "cargo-deny 0.19.0" ] || { printf 'COULD-NOT-CHECK: expected cargo-deny 0.19.0, got %s\n' "$ver" >&2; exit 75; }
+          echo "DENY_BIN=$DENY_BIN" >> "$GITHUB_ENV"
+          # rustup (and its default toolchain) for the script's trusted tool resolution.
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Scan default branch and update rolling RustSec tracker
         shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
           GH_TOKEN: ${{ github.token }}
+          # gh resolves the :owner/:repo placeholders from GH_REPO, not from the checkout's remotes.
+          GH_REPO: ${{ github.repository }}
+          MANIFEST_PATH: ${{ inputs.manifest_path }}
+          MASTER_ISSUE: ${{ inputs.master_issue }}
+          TARGET_REPO_FULL: ${{ github.repository }}
         run: |
           set -euo pipefail
-          CANT=75
-          # KEYS_FILE -> one open "ADVISORY ANDON: <key>" issue per key, created only when absent
-          andon_emit() {
-            local k open
-            "${GH:-gh}" label create advisory-andon --color B60205 >/dev/null 2>&1 || true
-            open=$("${GH:-gh}" issue list --label advisory-andon --state open --limit 500 --json title --jq '.[].title') || { echo "COULD-NOT-CHECK: issue list failed" >&2; return "$CANT"; }
-            while IFS= read -r k; do
-              [ -n "$k" ] || continue
-              if grep -qxF -- "ADVISORY ANDON: $k" <<<"$open"; then echo "andon already open: $k"; continue; fi
-              "${GH:-gh}" issue create --label advisory-andon --title "ADVISORY ANDON: $k" \
-                --body "Advisory \`$k\` is on the default branch (latest rustsec/advisory-db). It blocks no PR (ADV-001, paiml/infra#3648): fix by bumping the dependency in a normal PR." \
-                || { echo "COULD-NOT-CHECK: issue create failed for $k" >&2; return "$CANT"; }
-              echo "andon opened: $k"
-            done <"$1"
-          }
-          if [ "${SOV_ADV_LIB:-}" = 1 ]; then return 0; fi
-
-          export PATH="$RUNNER_TOOL_CACHE/cargo-home-security/bin:$HOME/.cargo/bin:$PATH"
-          command -v cargo-audit >/dev/null || cargo install cargo-audit --locked --root "$RUNNER_TOOL_CACHE/cargo-home-security"
-          GIT_CONFIG_COUNT=1
-          GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
-          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
-          export GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0 GIT_TERMINAL_PROMPT=0
-          DB="$RUNNER_TEMP/advisory-db-latest"
-          rm -rf -- "${DB:?}"
-          git clone -q --depth 1 https://github.com/rustsec/advisory-db.git "$DB"
-          echo "advisory-db latest: $(git -C "$DB" rev-parse HEAD) $(git -C "$DB" log -1 --format=%cI)"
-          IGN=$( (cat .cargo/audit.toml 2>/dev/null || true) | sed -n 's/.*\(RUSTSEC-[0-9]*-[0-9]*\).*/\1/p' | sort -u | sed 's/^/--ignore /' | tr '\n' ' ')
-          rc=0
-          # shellcheck disable=SC2086
-          cargo audit --db "$DB" --no-fetch --json $IGN >"$RUNNER_TEMP/andon.json" || rc=$?
-          case "$rc" in 0 | 1) ;; *) echo "::error::COULD-NOT-CHECK: cargo audit rc=$rc"; exit "$CANT" ;; esac
-          jq -e '.vulnerabilities.found | type == "boolean"' "$RUNNER_TEMP/andon.json" >/dev/null || { echo "::error::COULD-NOT-CHECK: not a cargo-audit report"; exit "$CANT"; }
-          jq -r '.vulnerabilities.list[]? | "\(.advisory.id)|\(.package.name)@\(.package.version)"' "$RUNNER_TEMP/andon.json" | LC_ALL=C sort -u >"$RUNNER_TEMP/andon.keys"
-          echo "findings on the default branch: $(wc -l <"$RUNNER_TEMP/andon.keys")"
-          andon_emit "$RUNNER_TEMP/andon.keys"
+          TARGET_REPO="${TARGET_REPO_FULL##*/}"
+          bash .paiml-dot-github/scripts/rust-advisory-andon.sh --self-test
+          bash .paiml-dot-github/scripts/rust-advisory-andon.sh \
+            --repo "$TARGET_REPO" \
+            --manifest "$MANIFEST_PATH" \
+            --master-issue "$MASTER_ISSUE" \
+            --cargo-deny "$DENY_BIN"

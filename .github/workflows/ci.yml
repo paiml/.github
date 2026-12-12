@@ -25,7 +25,9 @@ jobs:
       - name: GATE-ROLLUP-LIGHT (gate roll-ups never ask for a heavy runner)
         run: bash scripts/test-gate-rollup-light.sh
       - name: ADV-001 advisory gate - diff-only, pinned DB, positive control, mutants (RED->GREEN)
-        run: bash scripts/test-advisory-gate.sh
+        run: |
+          bash scripts/test-advisory-gate.sh
+          bash scripts/rust-advisory-gate-test.sh
       - name: pr-gate membership is GraphQL-first, fail-closed (RED->GREEN)
         run: bash scripts/test-pr-gate-membership.sh --self-test
       - name: TARGET-DIET workflow env + mutants (RED->GREEN)

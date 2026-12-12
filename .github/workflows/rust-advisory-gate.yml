@@ -1,0 +1,129 @@
+name: Rust Advisory Gate (R357)
+
+# R357 / FS-1736: Single shared reusable Rust advisory gate for all PAIML Rust repos.
+# - WARN (exit 0) on main (push), merge_group, workflow_dispatch, and PRs whose Cargo.lock
+#   diff adds no affected crate@version.
+# - FAIL (exit 1) ONLY when the PR's own Cargo.lock diff adds or bumps into an affected version.
+# - Zero advisory-id allowlists, zero --skip, zero `|| true`. Fails closed on tool/JSON errors.
+
+on:
+  workflow_call:
+    inputs:
+      manifest_path:
+        description: Path to Cargo.toml (default Cargo.toml; e.g. arbiter/Cargo.toml for infra)
+        required: false
+        default: Cargo.toml
+        type: string
+      runs_on:
+        description: JSON array of runner labels
+        required: false
+        default: '["self-hosted","clean-room"]'
+        type: string
+      gate_ref:
+        description: Pinned 40-hex commit SHA of paiml/.github matching the caller's @<sha> pin
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    name: rust-advisory-gate
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: 15
+    steps:
+      - name: Checkout target repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify gate_ref is a pinned 40-hex commit SHA
+        shell: bash
+        env:
+          GATE_REF: ${{ inputs.gate_ref }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$GATE_REF" =~ ^[0-9a-f]{40}$ ]]; then
+            printf 'FAIL: inputs.gate_ref must be a 40-hex commit SHA, got: %s\n' "$GATE_REF" >&2
+            exit 2
+          fi
+
+      - name: Checkout shared gate script (paiml/.github)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: paiml/.github
+          ref: ${{ inputs.gate_ref }}
+          path: .paiml-dot-github
+          persist-credentials: false
+
+      - name: Verify shared gate, andon, and test script SHA-256 hashes match reviewed workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXPECTED_GATE_SHA256="57917bf85e5f36a13dbf8f363bb8e3d8a89d71744f7a5102a838390fe1a6ec39"
+          EXPECTED_ANDON_SHA256="f9e8293afa0f715e019cf5edd10cf2ef7af7908055a60b8f62f972a9b16d5fa4"
+          EXPECTED_TEST_SHA256="9abf45bafed25502f2c69d147de422ea9992fbd6bc838a6d8a98b37f85564ded"
+          for pair in \
+            "rust-advisory-gate.sh:$EXPECTED_GATE_SHA256" \
+            "rust-advisory-andon.sh:$EXPECTED_ANDON_SHA256" \
+            "rust-advisory-gate-test.sh:$EXPECTED_TEST_SHA256"; do
+            name="${pair%%:*}"
+            want="${pair#*:}"
+            got=$(sha256sum ".paiml-dot-github/scripts/$name" | awk '{print $1}')
+            if [ "$got" != "$want" ]; then
+              printf 'FAIL: %s SHA-256 mismatch (got %s, want %s)\n' "$name" "$got" "$want" >&2
+              exit 2
+            fi
+          done
+
+      # Runs OUTSIDE the checkout: the PR's rust-toolchain file and .cargo/config are discovered from
+      # the working directory, so they must not choose the cargo that installs or reports cargo-deny.
+      # cargo-deny is then called by absolute path, never as the `deny` subcommand of cargo.
+      - name: Ensure cargo-deny 0.19.0 is installed
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          DENY_BIN="$RUNNER_TOOL_CACHE/cargo-home-security/bin/cargo-deny"
+          cur_ver=""
+          if [ -x "$DENY_BIN" ] && cur_ver=$("$DENY_BIN" --version 2>/dev/null); then
+            :
+          else
+            cur_ver=""
+          fi
+          if [ "$cur_ver" != "cargo-deny 0.19.0" ]; then
+            cargo install cargo-deny --version 0.19.0 --locked --force --root "$RUNNER_TOOL_CACHE/cargo-home-security"
+          fi
+          ver=$("$DENY_BIN" --version)
+          printf '%s\n' "$ver"
+          [ "$ver" = "cargo-deny 0.19.0" ] || { printf 'FAIL: expected cargo-deny 0.19.0, got %s\n' "$ver" >&2; exit 2; }
+          echo "DENY_BIN=$DENY_BIN" >> "$GITHUB_ENV"
+          # rustup (and its default toolchain) for the scripts' trusted tool resolution.
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Run R357 Rust advisory gate (self-test + live)
+        shell: bash
+        env:
+          MANIFEST_PATH: ${{ inputs.manifest_path }}
+          GH_EVENT: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          GITHUB_STEP_SUMMARY="" bash .paiml-dot-github/scripts/rust-advisory-gate-test.sh
+          if [ "$GH_EVENT" = "pull_request" ]; then
+            bash .paiml-dot-github/scripts/rust-advisory-gate.sh \
+              --event pull_request \
+              --manifest "$MANIFEST_PATH" \
+              --base-sha "$PR_BASE_SHA" \
+              --head-sha HEAD \
+              --cargo-deny "$DENY_BIN"
+          else
+            # Every other event (push, merge_group, workflow_dispatch, schedule, release, ...) WARNs.
+            bash .paiml-dot-github/scripts/rust-advisory-gate.sh \
+              --event "$GH_EVENT" \
+              --manifest "$MANIFEST_PATH" \
+              --cargo-deny "$DENY_BIN"
+          fi
