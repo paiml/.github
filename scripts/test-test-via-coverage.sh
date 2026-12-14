@@ -53,6 +53,11 @@ mkdir -p "$t/bin"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$t/bin/git"
 cat > "$t/bin/cargo" <<'CARGO_STUB'
 #!/usr/bin/env bash
+# `cargo metadata` answers the scope step (one lib member, root = cwd); it is not a test call, so it is not logged.
+if [[ "${1:-}" == metadata ]]; then
+  printf '{"packages":[{"id":"bashrs 0.1.0","name":"bashrs","manifest_path":"%s/Cargo.toml","targets":[{"kind":["lib"]}]}],"workspace_members":["bashrs 0.1.0"]}\n' "$(pwd -P)"
+  exit 0
+fi
 printf '%s\n' "$*" >> "$STUB_LOG"
 case "${STUB_MODE:-}" in
   member_fail)
