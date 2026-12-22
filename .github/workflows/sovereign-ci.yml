@@ -29,12 +29,13 @@ on:
         type: string
       runs_on:
         description: >-
-          JSON array of runner labels for every job of this workflow. Default = the intel clean-room
-          pool this workflow always used. aprender passes ["self-hosted","X64","Linux","build"] so its
+          JSON array of runner labels for every job of this workflow. Default = the x86-64 clean-room
+          pool: the container image is amd64 only, so a caller that passes its own list must name X64 too.
+          aprender passes ["self-hosted","X64","Linux","build"] so its
           CI can land on any x86 box carrying the `build` pool label (paiml/aprender#3100, operator
           2026-09-10: builds may use any of intel/gx10/yoga; redirect = toggle the label on a box).
         required: false
-        default: '["self-hosted","clean-room"]'
+        default: '["self-hosted","clean-room","X64"]'
         type: string
       test_args:
         description: 'Extra args for cargo test (e.g. --features cli)'

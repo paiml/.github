@@ -12,6 +12,9 @@ check(){ local f=$1 l; l=$(gate_runs_on "$f")
   case "$l" in *gate-light*) ok "$f: gate roll-up runs on gate-light";; *) bad "$f: gate roll-up not on gate-light: $l";; esac; }
 check "$root/.github/workflows/ci.yml"; check "$root/.github/workflows/sovereign-ci.yml"
 grep -q 'ubuntu-latest' <<<"$(gate_runs_on "$root/.github/workflows/sovereign-ci.yml")" && ok "fork-head branch still hosted (NO-FORK-1 kept)" || bad "NO-FORK-1 hosted branch lost"
+# the container image is amd64 only, so the default labels of runs_on must name the architecture
+d=$(awk '/^      runs_on:$/{g=1;next} g&&/^        default:/{print;exit}' "$root/.github/workflows/sovereign-ci.yml")
+case "$d" in *'"X64"'*) ok "runs_on default names X64";; *) bad "runs_on default does not name X64: $d";; esac
 # mutants: putting the heavy pool back must be caught
 t=$(mktemp -d); trap 'rm -rf "${t:?}"' EXIT; mkdir -p "$t/.github/workflows"
 if [ -z "${GRL_INNER:-}" ]; then
