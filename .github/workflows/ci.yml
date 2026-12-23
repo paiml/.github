@@ -18,6 +18,8 @@ jobs:
       - uses: actions/checkout@v6
       - name: roadmap-fragment-parity shallow-checkout falsifier (RED->GREEN)
         run: bash scripts/test-roadmap-fragment-parity-shallow.sh
+      - name: Only the job gate may leave the runners of runs_on, and only when the caller asks
+        run: bash scripts/test-gate-seat.sh
       - name: Lint workflow YAML
         shell: bash
         run: |

@@ -128,6 +128,11 @@ on:
         required: false
         default: '.pmat/coverage-baseline.txt'
         type: string
+      light_jobs_on_tier2_gate:
+        description: 'Run the short job gate on tier2-gate instead of the runners of runs_on'
+        required: false
+        default: false
+        type: boolean
 
 # HD-02: Least-privilege token — only escalate where needed
 permissions:
@@ -1783,7 +1788,9 @@ jobs:
 
   gate:
     name: gate
-    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    # This job only adds up the results of the jobs in `needs` (bash, no checkout, no toolchain). With
+    # light_jobs_on_tier2_gate it does not wait for one of the big runners of runs_on. Off by default: no other caller changes.
+    runs-on: ${{ inputs.light_jobs_on_tier2_gate && fromJSON('["self-hosted","tier2-gate"]') || fromJSON(inputs.runs_on) }}
     timeout-minutes: 5
     if: always()
     needs: [test, lint, coverage, security, provenance]
