@@ -160,6 +160,15 @@ on:
         required: false
         default: ''
         type: string
+      lint_library_store:
+        description: >-
+          Default false (unchanged). When true, `lint` builds in <folder>/lint, and a run whose folder is
+          empty first gets a COPY of the outside (registry) libraries a green lint of the default branch
+          left on the same machine. Only a push or schedule on the default branch writes that store; every
+          other run mounts it read only. It never holds anything of the workspace's own or path/git packages.
+        required: false
+        default: false
+        type: boolean
       coverage_baseline_file:
         description: >
           Path (repo-relative) to a committed file holding a single float = the
@@ -600,13 +609,17 @@ jobs:
         - /var/log/ci-metrics:/var/log/ci-metrics
         # paiml/infra#75: per-PR CARGO_TARGET_DIR isolation — see test job.
         - /mnt/nvme-raid0/targets/sovereign-ci-${{ inputs.repo }}/${{ github.event.pull_request.number || github.ref_name }}:/workspace/target
+        # Outside-library store (input lint_library_store): read only for everything but the default branch.
+        - ${{ inputs.lint_library_store && format('/mnt/nvme-raid0/targets/sovereign-ci-{0}-lint-store:/lint-store{1}', inputs.repo, !((github.event_name == 'push' || github.event_name == 'schedule') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && ':ro' || '') || '/var/log/ci-metrics:/lint-store-off:ro' }}
     # PMAT-159 (2026-04-20): bumped 30→60 min so workspace-mode callers
     # (test_workspace: true) have headroom to compile + test large workspaces.
     # Default --lib callers are well under 30 min; the ceiling only binds for
     # aprender-scale workspaces and is safe to extend fleet-wide.
     timeout-minutes: 60
     env:
-      CARGO_TARGET_DIR: /workspace/target
+      CARGO_TARGET_DIR: ${{ inputs.lint_library_store && '/workspace/target/lint' || '/workspace/target' }}
+      SOV_STORE: /lint-store
+      SOV_STORE_WRITE: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
     steps:
       # Pre-checkout EACCES self-heal — see the `test` job for the five-whys
       # (paiml/.github#42). Root-owned leftovers from a hard-killed job break
@@ -772,6 +785,30 @@ jobs:
             /usr/local/cargo/registry
             /usr/local/cargo/git
           key: ${{ runner.os }}-cargo-clippy-${{ hashFiles('**/Cargo.lock') }}
+      - name: Lint library store (seed an empty folder)
+        if: ${{ inputs.lint_library_store }}
+        shell: bash
+        run: |
+          [ -f Cargo.lock ] || { echo "lint store: no Cargo.lock, building as without a store"; exit 0; }
+          # main's folder stays warm and is not keyed by image: what another compiler or image built is dropped first.
+          host="$({ rustc -vV; dpkg-query -W 2>/dev/null || true; } | sha256sum | cut -c1-64)"
+          [ "$(cat "$CARGO_TARGET_DIR/.sov-host" 2>/dev/null)" = "$host" ] || rm -rf "${CARGO_TARGET_DIR:?}/debug" "${CARGO_TARGET_DIR:?}/.sov-locks"
+          mkdir -p "$CARGO_TARGET_DIR/.sov-locks"; echo "$host" > "$CARGO_TARGET_DIR/.sov-host"
+          # Every lock file this folder was built with: a name that was ever a path or git package stays our own.
+          cp Cargo.lock "$CARGO_TARGET_DIR/.sov-locks/$(sha256sum Cargo.lock | cut -c1-64)"
+          # The key: compiler and host, the image's packages, the lock file.
+          KEY="$({ echo "$host"; cat Cargo.lock; } | sha256sum | cut -c1-64)"
+          echo "SOV_STORE_KEY=$KEY" >> "$GITHUB_ENV"
+          src="$SOV_STORE/$KEY"
+          [ -f "$src/.complete" ] && [ ! -e "$CARGO_TARGET_DIR/debug" ] || { echo "lint store: nothing to copy"; exit 0; }
+          tmp="$(mktemp -d "$CARGO_TARGET_DIR/.seed.XXXXXX")" || { echo "::warning::lint store: copy failed, building as without a store"; exit 0; }   # its own name
+          # A real copy (never links into the store), moved in only if the entry was still there afterwards.
+          if cp -a "$src/debug" "$tmp/debug" && [ -f "$src/.complete" ] && mv -T "$tmp/debug" "$CARGO_TARGET_DIR/debug"; then
+            echo "lint store: copied $KEY"
+          else
+            echo "::warning::lint store: copy failed, building as without a store"
+          fi
+          rm -rf "${tmp:?}"
       - name: Format check
         # Was suppressed TWICE — `|| echo` swallowed the exit code and
         # `continue-on-error` swallowed the step — so removing either one alone
@@ -836,6 +873,69 @@ jobs:
           else
             echo "::warning::No deny.toml — skipping supply chain audit"
           fi
+      - name: Lint library store (save, default branch only)
+        if: ${{ inputs.lint_library_store }}
+        shell: bash
+        run: |
+          [ "$SOV_STORE_WRITE" = true ] && [ -n "${SOV_STORE_KEY:-}" ] || { echo "lint store: this run does not write"; exit 0; }
+          # The store is optional: a full, broken or unwritable disk is a warning, never a red lint.
+          trap 'echo "::warning::lint store: the save step failed"; [ -z "${tmp:-}" ] || rm -rf "${tmp:?}"; exit 0' ERR
+          max_mb="${SOV_STORE_MAX_MB:-20480}"
+          dst="$SOV_STORE/$SOV_STORE_KEY"
+          if [ -f "$dst/.complete" ]; then
+            touch "$dst/.complete"
+          else
+            # Outside = every package of that name in Cargo.lock comes from a registry. Path and git packages are our own.
+            declare -A outside=() hashes=()
+            while read -r name; do outside[$name]=1; done < <(awk '
+              function flush() { if (n != "") { if (r) reg[n] = 1; else own[n] = 1 } n = ""; r = 0 }
+              /^\[/ { flush() }
+              /^name = / { n = $3; gsub(/"/, "", n) }
+              /^source = "(registry|sparse)\+/ { r = 1 }
+              END { flush(); for (n in reg) if (!(n in own)) print n }' "$CARGO_TARGET_DIR"/.sov-locks/* Cargo.lock)
+            tmp="$(mktemp -d "$SOV_STORE/.tmp.XXXXXX")"; chmod 755 "$tmp"
+            mkdir -p "$tmp/debug/.fingerprint" "$tmp/debug/build" "$tmp/debug/deps"
+            # Only what belongs to an outside package is copied in; everything else never reaches the store.
+            for unit in "$CARGO_TARGET_DIR"/debug/.fingerprint/* "$CARGO_TARGET_DIR"/debug/build/*; do
+              base="${unit##*/}"
+              [ -d "$unit" ] && [ -n "${outside[${base%-*}]:-}" ] || continue
+              cp -a "$unit" "$tmp/${unit#"$CARGO_TARGET_DIR"/}"
+              hashes[${base##*-}]=1
+            done
+            files=()
+            for file in "$CARGO_TARGET_DIR"/debug/deps/*; do
+              base="${file##*/}"; base="${base%%.*}"
+              [ -f "$file" ] && [ -n "${hashes[${base##*-}]:-}" ] && files+=("$file")
+            done
+            size_mb=0
+            if [ "${#files[@]}" -gt 0 ]; then
+              cp -a -t "$tmp/debug/deps" -- "${files[@]}"
+              size_mb="$(du -sm "$tmp" | cut -f1)"
+            fi
+            if [ "${#files[@]}" -gt 0 ] && [ "$size_mb" -le "$max_mb" ]; then
+              touch "$tmp/.complete"
+              # Renamed into place: a reader never sees half an entry. A second writer of the same key loses.
+              mv -T "$tmp" "$dst" || echo "lint store: entry already there"
+              echo "lint store: saved ${#files[@]} files, ${size_mb} MB"
+            else
+              echo "::warning::lint store: not saved (${#files[@]} files, ${size_mb} MB, limit ${max_mb} MB)"
+            fi
+            rm -rf "${tmp:?}"
+          fi
+          # Limits, removed by the job that writes: leftovers after a day, entries unused for 14 days, then oldest first.
+          find "$SOV_STORE" -mindepth 1 -maxdepth 1 -mmin +1440 ! -exec test -f "{}/.complete" ';' -exec rm -rf {} +
+          total="$(du -sm "$SOV_STORE" | cut -f1)"
+          while read -r mark; do
+            old="${mark%/.complete}"
+            if [[ "$old" == *..* ]]; then continue; fi
+            [ "$old" != "$dst" ] || continue
+            [ -n "$(find "$mark" -mtime "+${SOV_STORE_MAX_DAYS:-14}")" ] || [ "$total" -gt "$max_mb" ] || continue
+            size_mb="$(du -sm "$old" | cut -f1)"
+            # The mark goes first: a reader looks for it again after its copy.
+            rm -f "${old:?}/.complete"
+            rm -rf "${old:?}"
+            total=$((total - size_mb))
+          done < <(ls -1tr "$SOV_STORE"/*/.complete 2>/dev/null)
       # paiml/.github#42 (2026-07-27): scope widened from "$GITHUB_WORKSPACE/.."
       # to the whole _work root. The container's HOME is /github/home, bind-
       # mounted from _work/_temp/_github_home, and actions are extracted into
