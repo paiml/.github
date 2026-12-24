@@ -25,6 +25,8 @@ jobs:
         run: bash scripts/test-roadmap-fragment-parity-shallow.sh
       - name: GATE-ROLLUP-LIGHT (gate roll-ups never ask for a heavy runner)
         run: bash scripts/test-gate-rollup-light.sh
+      - name: LIGHT-RUNS-ON (only security and provenance, by one expression; RED->GREEN)
+        run: bash scripts/test-light-runs-on.sh
       - name: ADV-001 advisory gate - diff-only, pinned DB, positive control, mutants (RED->GREEN)
         run: bash scripts/test-advisory-gate.sh
       - name: pr-gate membership is GraphQL-first, fail-closed (RED->GREEN)
