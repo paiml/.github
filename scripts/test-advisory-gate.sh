@@ -207,5 +207,84 @@ r=$(an ""); [ "$r" = 0 ] && [ "$(grep -c 'issue create' "$T/gh.calls")" = 2 ] &&
 r=$(an "ADVISORY ANDON: RUSTSEC-2026-0459|libsqlite3-sys@0.30.1"); [ "$r" = 0 ] && [ "$(grep -c 'issue create' "$T/gh.calls")" = 1 ] && ok "andon: an open issue is not duplicated" || bad "andon dedupe rc=$r"
 r=$(an "" 1); [ "$r" = 75 ] && ! grep -q 'issue create' "$T/gh.calls" && ok "andon: issue list failure -> 75, nothing created" || bad "andon list failure rc=$r"
 
+# ---- every workflow names an exact Rust release, and no job changes a shared toolchain ----
+# floating FILE... -> the lines that name no exact release; comments do not count
+floating() {
+  awk '
+    { line = $0; sub(/^[ \t]*#.*/, "", line); sub(/[ \t]#.*/, "", line) }
+    { exact = line ~ /[0-9]+\.[0-9]+\.[0-9]+|nightly-[0-9]+-[0-9]+-[0-9]+|[$]/; gsub(/nightly-[0-9]+-[0-9]+-[0-9]+/, "", line) }
+    (line ~ /rustup|toolchain|RUST[A-Z_]*[=:]|(cargo|rustc) [+]/ && line ~ /(^|[^A-Za-z_])(stable|beta|nightly)([^A-Za-z_]|$)/) ||
+    line ~ /uses:.*(rust-toolchain|actions-rs|rustup)/ ||
+    line ~ /rustup +(update|default|self|override)/ ||
+    (line ~ /rustup +(toolchain +)?install/ && !exact) { print FILENAME ":" FNR ": " $0 }
+  ' "$@"
+}
+hits=$(floating .github/workflows/*.yml)
+[ -z "$hits" ] && ok "every workflow names an exact Rust release" || { bad "a workflow names no exact Rust release"; printf '%s\n' "$hits"; }
+tc() { printf '%s\n' "$2" >"$T/tc.yml"; local h; h=$(floating "$T/tc.yml"); if [ "$1" = red ]; then [ -n "$h" ]; else [ -z "$h" ]; fi && ok "toolchain line -> $1: $2" || bad "toolchain line is not $1: $2"; }
+tc red   '      - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable'
+tc red   '      - uses: dtolnay/rust-toolchain@stable'
+tc red   '          rustup toolchain install stable --profile minimal'
+tc red   '          rustup toolchain install beta'
+tc red   '          rustup toolchain install nightly'
+tc red   '          rustup toolchain install --profile minimal'
+tc red   '          rustup install 1.95'
+tc red   '          rustup update'
+tc red   '          rustup default 1.95.0'
+tc red   '          rustup run nightly rustfmt --version'
+tc red   '          cargo +nightly fmt --all -- --check'
+tc red   '          cargo +stable build'
+tc red   '      RUSTUP_TOOLCHAIN: stable'
+tc red   '          rel=1; echo "RUSTUP_TOOLCHAIN=beta" >> "$GITHUB_ENV"'
+tc red   '          toolchain: stable'
+tc red   '          RUST_FMT_RELEASE=nightly'
+tc green '          rustup toolchain install 1.95.0'
+tc green '          cargo +nightly-2025-11-21 fmt'
+tc green '      image: localhost:5000/sovereign-ci:stable@sha256:66f3'
+tc green '          # rustup update stable'
+# ---- the two steps that pick a release: install only what is missing, one install at a time ----
+step() { awk -v n="$2" 'index($0,n){s=1;next} s&&/^      - name:/{exit} s&&/^      #/{exit} s&&/^        run: \|/{r=1;next} r{sub(/^          /,"");print}' "$1"; }
+step "$WF" '- name: Rust release for this job' >"$T/rel.sh"
+step .github/workflows/unified-gate.yml '- name: "L1: cargo fmt --check"' >"$T/fmt.sh"
+[ -s "$T/rel.sh" ] && [ -s "$T/fmt.sh" ] || { echo "FAIL: could not extract the release steps"; exit 2; }
+mkdir -p "$T/rbin" "$T/rhome" "$T/plain" "$T/pinned"
+printf '[toolchain]\nchannel = "1.94.1"\n' >"$T/pinned/rust-toolchain.toml"
+cat >"$T/rbin/rustup" <<'STUB'
+#!/usr/bin/env bash
+S=${STUB_DIR:?}
+case "$1 $2" in
+  "toolchain list") cat "$S/has" ;;
+  "toolchain install") echo "$*" >>"$S/installs"; sleep 1; [ -z "${STUB_FAIL:-}" ] || exit 1; echo "$3-x86_64-unknown-linux-gnu" >>"$S/has" ;;
+  "show home") echo "$S/rhome" ;;
+  "run "*) grep -q "^$2-" "$S/has" ;;
+  *) echo "$*" >>"$S/other" ;;
+esac
+STUB
+printf '#!/usr/bin/env bash\necho "$*" >>"$STUB_DIR/cargo.calls"\n' >"$T/rbin/cargo"
+chmod +x "$T/rbin/rustup" "$T/rbin/cargo"
+printf 'imports_granularity = "Crate"\n' >"$T/plain/rustfmt.toml"
+reset() { : >"$T/genv"; : >"$T/installs"; : >"$T/other"; : >"$T/cargo.calls"; printf '%s\n' "$1" >"$T/has"; }
+run() { ( cd "$T/$1" && PATH="$T/rbin:$PATH" STUB_DIR="$T" GITHUB_ENV="$T/genv" GITHUB_PATH="$T/gpath" NEEDS_NIGHTLY=true STUB_FAIL="${3:-}" bash -e "$T/$2" ) >"${4:-$T/rel.out}" 2>&1; }
+twice() { local p1 p2 r1=0 r2=0; run plain "$1" "" "$T/a.out" & p1=$!; run plain "$1" "" "$T/b.out" & p2=$!; wait "$p1" || r1=$?; wait "$p2" || r2=$?; [ "$r1$r2" = 00 ] && [ "$(grep -c . "$T/installs")" = 1 ]; }
+S=stable-x86_64-unknown-linux-gnu
+reset 1.95.0-x86_64-unknown-linux-gnu
+run plain rel.sh && [ ! -s "$T/installs" ] && [ ! -s "$T/other" ] && grep -q 'already on this runner' "$T/rel.out" && grep -qx RUSTUP_TOOLCHAIN=1.95.0 "$T/genv" && ok "release there -> no install call, it is used" || bad "release there"
+reset 1.95.0-x86_64-unknown-linux-gnu
+run pinned rel.sh && ! grep -q RUSTUP_TOOLCHAIN "$T/genv" && ok "own rust-toolchain.toml -> kept" || bad "own toolchain file is not kept"
+reset "$S"
+run plain rel.sh && [ "$(cat "$T/installs")" = 'toolchain install 1.95.0 --profile minimal --no-self-update' ] && [ ! -s "$T/other" ] && ok "release missing -> exactly one install call, exact name" || bad "release missing"
+reset "$S"
+twice rel.sh && ok "two jobs at once -> one install" || bad "two at once: installs=$(grep -c . "$T/installs")"
+reset "$S"
+! run plain rel.sh fail && [ "$(grep -c '::error::' "$T/rel.out")" = 1 ] && [ ! -s "$T/genv" ] && ok "install fails -> red, one line" || bad "failed install"
+reset nightly-2025-11-21-x86_64-unknown-linux-gnu
+run plain fmt.sh && [ ! -s "$T/installs" ] && [ "$(cat "$T/cargo.calls")" = '+nightly-2025-11-21 fmt --all -- --check' ] && ok "fmt: nightly there -> no install call" || bad "fmt: nightly there"
+reset "$S"
+run plain fmt.sh && [ "$(cat "$T/installs")" = 'toolchain install nightly-2025-11-21 --profile minimal -c rustfmt --no-self-update' ] && [ ! -s "$T/other" ] && ok "fmt: nightly missing -> exactly one install call" || bad "fmt: nightly missing"
+reset "$S"
+twice fmt.sh && ok "fmt: two at once -> one install" || bad "fmt two at once: installs=$(grep -c . "$T/installs")"
+reset "$S"
+! run plain fmt.sh fail && [ ! -s "$T/cargo.calls" ] && grep -q '::error::rustfmt' "$T/rel.out" && ok "fmt: install fails -> red, no format with another release" || bad "fmt: failed install"
+
 echo "advisory gate falsifier: $oks ok, $fails failed$([ -n "${ADV_REAL_DB:-}" ] && echo " (REAL cargo-audit, advisory-db $REV)")"
 [ "$fails" = 0 ]

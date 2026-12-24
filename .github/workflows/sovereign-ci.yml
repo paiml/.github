@@ -1821,7 +1821,30 @@ jobs:
           done
           # Note: generated contract macros may have unused variables (provable-contracts#64).
           # This is handled by adding -A unused-variables to the clippy step.
-      - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
+      # One exact Rust release. If the runner has it, nothing is installed or changed. If not, exactly this release is
+      # installed beside the others, under a lock in the rustup home so two jobs never install at once. The runner's
+      # default is never changed. A repository with its own rust-toolchain file keeps that release for its own calls.
+      - name: Rust release for this job (exact)
+        run: |
+          RUST_REL=1.95.0
+          if ! command -v rustup >/dev/null && [ -x "$HOME/.cargo/bin/rustup" ]; then
+            PATH="$HOME/.cargo/bin:$PATH"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          command -v rustup >/dev/null || { echo "::error::rustup is not on this runner"; exit 1; }
+          have() { rustup toolchain list | grep -q "^$RUST_REL-"; }
+          if have; then
+            echo "Rust $RUST_REL: already on this runner, nothing installed"
+          else
+            (
+              flock -w 300 9 || exit 1
+              if have; then echo "Rust $RUST_REL: another job installed it while this one waited"; exit 0; fi
+              rustup toolchain install "$RUST_REL" --profile minimal --no-self-update || exit 1
+              echo "Rust $RUST_REL: was missing, installed beside the others"
+            ) 9>"$(rustup show home)/.ci-toolchain-install.lock" || { echo "::error::Rust $RUST_REL is not on this runner and could not be installed"; exit 1; }
+          fi
+          echo "SOV_RUST_RELEASE=$RUST_REL" >> "$GITHUB_ENV"
+          if [ ! -f rust-toolchain.toml ] && [ ! -f rust-toolchain ]; then echo "RUSTUP_TOOLCHAIN=$RUST_REL" >> "$GITHUB_ENV"; fi
       # FIVE-WHYS ROOT CAUSE (2026-04-24, aprender#1043 ANDON, paiml/infra#77):
       # The `security` job runs bare-metal (runs-on: [self-hosted, clean-room])
       # so 16 intel-clean-room-* runners all share HOME=/home/noah and thus
@@ -1857,7 +1880,7 @@ jobs:
           export CARGO_HOME="$RUNNER_TOOL_CACHE/cargo-home-security"
           mkdir -p "$CARGO_HOME"
           echo "CARGO_HOME=$CARGO_HOME" >> "$GITHUB_ENV"
-          cargo install cargo-audit --locked --root "$CARGO_HOME" || true
+          RUSTUP_TOOLCHAIN="$SOV_RUST_RELEASE" cargo install cargo-audit --locked --root "$CARGO_HOME" || true
           echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
       # ADV-001 (paiml/infra#3648, Noah 2026-11-09 16:30): "a security alert cannot take our
       # entire build system for ALL REPOS down the day". RUSTSEC-2026-0459 turned every PR red
