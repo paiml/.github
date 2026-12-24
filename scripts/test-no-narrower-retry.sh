@@ -33,6 +33,8 @@ case "$STUB_MODE" in
   pkg) case " $* " in
     *" -p "*) echo "error: package ID specification 'x' did not match any packages"; exit 101 ;;
     *" --lib "*) echo "$E"; exit 101 ;; esac; echo "test result: ok." ;;
+  no_unit) case " $* " in *" --lib "*) echo "error: no tests to run"; exit 4 ;; esac; echo "     Summary [   0.1s] 3 tests run: 3 passed" ;;
+  no_tests) echo "error: no tests to run"; exit 4 ;;
   pass) echo "test result: ok." ;;
 esac
 STUB
@@ -62,6 +64,8 @@ row ok 3 bin_only true yes               "test: 'no library targets' still falls
 row ok 3 pkg false yes                   "test: the package-spec error still falls back"
 row ok 1 pass true no                    "test: nextest missing -> cargo test, once"
 row ok 1 pass false yes                  "test: a green run is one call"
+row ok 2 no_unit true yes                "test: nextest finds no test with --lib -> the run without --lib decides"
+row fail 2 no_tests true yes             "test: no test at all stays red (exit 4 is never green)"
 # mutant <name> <sed> <mode>: without this guard the red run must be accepted or retried
 mutant(){ sed "$2" "$t/test.sh" > "$t/test_m.sh"
   cmp -s "$t/test_m.sh" "$t/test.sh" && { bad "mutant $1 did not apply"; return; }
