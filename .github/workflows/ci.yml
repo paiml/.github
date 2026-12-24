@@ -22,6 +22,8 @@ jobs:
         run: bash scripts/test-gate-seat.sh
       - name: SKIP-ON-PR (only test, security, provenance, only on a pull request; RED->GREEN)
         run: bash scripts/test-skip-on-pull-request.sh
+      - name: A red test is never retried on a narrower set (RED->GREEN)
+        run: bash scripts/test-no-narrower-retry.sh
       - name: Lint workflow YAML
         shell: bash
         run: |
