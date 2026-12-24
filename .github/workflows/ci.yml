@@ -13,7 +13,8 @@ jobs:
     # private repos, and at the spending limit a job does not start at all,
     # reporting `failure` with zero steps. See paiml/infra#231.
     timeout-minutes: 15
-    runs-on: [self-hosted, Linux, X64, clean-room, intel]
+    # The runner kept for public repositories. No step needs a tool that only one machine has: the YAML lint is shell, actionlint is downloaded.
+    runs-on: [self-hosted, Linux, X64, clean-room, public-gate]
     steps:
       - uses: actions/checkout@v6
       - name: NO-FORK-1 guard test (RED->GREEN)
@@ -45,51 +46,9 @@ jobs:
       - name: infra-fetch-v1 (unified-gate infra sync, https when a token is passed, RED->GREEN)
         run: bash scripts/test-infra-fetch.sh --self-test && bash scripts/test-infra-fetch.sh
       - name: Lint workflow YAML
-        shell: bash
-        run: |
-          set -euo pipefail
-          # THREE MECHANISMS, EACH ONE FIXING THE LAST.
-          #
-          # 1. `pip install yamllint && yamllint … || true` mutated the SYSTEM
-          #    python of a persistent, shared self-hosted runner, and `|| true`
-          #    meant this step could not fail — a "source-validation gate" that
-          #    always passed.
-          # 2. `uvx yamllint -d relaxed …` fixed both: a throwaway environment,
-          #    no trace, and armed. Arming it was measured, not assumed —
-          #    yamllint exits 0 on this tree (0 errors, 279 line-length
-          #    warnings, and warnings do not affect its exit status). THAT PART
-          #    STANDS; the step still fails on real errors and stays quiet about
-          #    cosmetics.
-          #
-          #    What broke was the delivery: an ephemeral environment resolved
-          #    per run, on a box where uv's cache is shared by 16 runner
-          #    services, started dying with
-          #        ModuleNotFoundError: No module named 'yamllint.cli'
-          #    — a broken interpreter environment reported as a lint failure, on
-          #    every PR to this repo (paiml/.github#63).
-          # 3. So the linter is PROVISIONED, exactly like every other tool this
-          #    fleet's CI depends on: infra's `stack-tool-yamllint` (PMAT-234)
-          #    pins it into /opt/fleet-bin, which is root-owned, first on the
-          #    runner PATH and survives a rust-cache prune. One declared
-          #    version, installed once, not resolved per job.
-          #
-          # `|| true` IS NOT COMING BACK, and neither is a "skip if missing"
-          # branch. An absent verifier is a NO-GO, never a pass: this org has
-          # already shipped a `if command -v pv; then …; else echo skip; fi`
-          # that reported green for months while the thing it guarded was
-          # unvalidatable. Hence the explicit refusal below — it names the
-          # resource that installs the tool so the remedy is one line, not a
-          # bisect.
-          export PATH="/opt/fleet-bin/bin:$PATH"
-          command -v yamllint || {
-            echo "::error::yamllint is not in fleet-bin (infra stack-tool-yamllint, PMAT-234) — absent linter is a NO-GO"
-            exit 1
-          }
-          # Printed, always: which binary and which version produced the
-          # verdict. A green from an unknown linter version is a claim nobody
-          # can reproduce.
-          /opt/fleet-bin/bin/yamllint --version
-          /opt/fleet-bin/bin/yamllint -d relaxed .github/workflows/
+        # Was `yamllint -d relaxed`, provisioned on one machine pool only, so this job could not move off it (paiml/.github#149).
+        # Its errors on workflow files: syntax and duplicate keys (actionlint, next step) and line ends (this script).
+        run: bash scripts/lint-workflow-yaml.sh --self-test && bash scripts/lint-workflow-yaml.sh
       - name: actionlint
         shell: bash
         env:
@@ -109,7 +68,7 @@ jobs:
           #
           # 2. It could not FAIL. fail-on-error:false was load-bearing because
           #    actionlint's entire output on this repo was runner-label false
-          #    positives — it does not know `clean-room` / `intel` / `rtx4090`.
+          #    positives — it does not know custom labels such as `clean-room`.
           #    Those are now declared in .github/actionlint.yaml, so the check is
           #    armed. Measured: rc=0 clean on this tree, and rc=1 with the
           #    correct diagnosis when a bogus `needs:` entry is injected, so it
