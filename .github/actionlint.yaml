@@ -30,3 +30,4 @@ self-hosted-runner:
     - merge-queue
     - gate-light
     - gate-light-org
+    - public-gate
