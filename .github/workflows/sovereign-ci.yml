@@ -128,6 +128,13 @@ on:
         required: false
         default: '.pmat/coverage-baseline.txt'
         type: string
+      skip_on_pull_request:
+        description: >-
+          Jobs to leave out on a pull_request event, words out of `test`, `security` and `provenance`, separated by
+          spaces. Every other event runs them. Any other word turns `gate` red. Empty (the default) leaves nothing out.
+        required: false
+        default: ''
+        type: string
       light_jobs_on_tier2_gate:
         description: 'Run the short job gate on tier2-gate instead of the runners of runs_on'
         required: false
@@ -149,6 +156,7 @@ env:
 jobs:
   test:
     name: test
+    if: ${{ !(github.event_name == 'pull_request' && contains(format(' {0} ', inputs.skip_on_pull_request), ' test ')) }}
     runs-on: ${{ fromJSON(inputs.runs_on) }}
     container:
       # paiml/rmedia#879: container_image (default: this digest). An empty image
@@ -1370,6 +1378,7 @@ jobs:
 
   security:
     name: security
+    if: ${{ !(github.event_name == 'pull_request' && contains(format(' {0} ', inputs.skip_on_pull_request), ' security ')) }}
     runs-on: ${{ fromJSON(inputs.runs_on) }}
     timeout-minutes: 10
     # Rule 8: Security is a required check — no more continue-on-error.
@@ -1753,6 +1762,7 @@ jobs:
 
   provenance:
     name: provenance
+    if: ${{ !(github.event_name == 'pull_request' && contains(format(' {0} ', inputs.skip_on_pull_request), ' provenance ')) }}
     # 2026-08-20: was ubuntu-latest under an f8 allowlist entry claiming OIDC
     # id-tokens are "only issued on GitHub-hosted runners". That claim is wrong:
     # GitHub mints OIDC id-tokens for self-hosted runners too — the runner
@@ -1809,7 +1819,7 @@ jobs:
       #
       # Requiring "success" makes every non-success state stop the line, which
       # is the only safe default for a gate: a check that did not run has not
-      # passed. `skipped` is deliberately NOT tolerated here — all four of these
+      # passed. `skipped` is NOT tolerated here but for the two cases below (coverage_on, skip_on_pull_request): all of these
       # jobs are mandatory, and a silently skipped mandatory job is exactly the
       # failure mode this replaces.
       - name: Check results
@@ -1817,6 +1827,7 @@ jobs:
           COVERAGE_ON: ${{ inputs.coverage_on }}
           EVENT_NAME: ${{ github.event_name }}
           GIT_REF: ${{ github.ref }}
+          SKIP_ON_PR: ${{ inputs.skip_on_pull_request }}
         run: |
           rc=0
           # coverage_on: 'always' keeps the rule above verbatim (coverage must succeed).
@@ -1836,15 +1847,34 @@ jobs:
               *) coverage_owed=0 ;;
             esac
           fi
+          # skip_on_pull_request: a job named there is skipped by its own `if:` on a pull_request, and only that skip
+          # is accepted. Those jobs have no `needs:`, so nothing else can skip them (test-skip-on-pull-request.sh).
+          left_out=" "
+          set -f
+          for w in $SKIP_ON_PR; do
+            case "$w" in
+              test|security|provenance) left_out="$left_out$w " ;;
+              *) echo "::error::skip_on_pull_request: '$w' is not one of test, security, provenance"; exit 1 ;;
+            esac
+          done
+          set +f
+          # `provenance` is judged only for a caller that names it, as before for everybody else.
+          provenance_pair=""
+          case "$left_out" in *" provenance "*) provenance_pair="provenance:${{ needs.provenance.result }}" ;; esac
           for pair in \
             "test:${{ needs.test.result }}" \
             "lint:${{ needs.lint.result }}" \
             "coverage:${{ needs.coverage.result }}" \
-            "security:${{ needs.security.result }}"; do
+            "security:${{ needs.security.result }}" \
+            $provenance_pair; do
             job="${pair%%:*}"
             res="${pair#*:}"
             if [ "$job" = coverage ] && [ "$coverage_owed" = 0 ] && [ "$res" = skipped ]; then
               echo "coverage: NOT MEASURED on ${EVENT_NAME} (coverage_on=tag; owed on v* tags and dispatch)"
+              continue
+            fi
+            if [ "$res" = skipped ] && [ "$EVENT_NAME" = pull_request ] && [[ "$left_out" == *" $job "* ]]; then
+              echo "${job}: NOT RUN on pull_request (skip_on_pull_request); it runs on every other event"
               continue
             fi
             if [ "$res" != "success" ]; then
@@ -1857,4 +1887,4 @@ jobs:
             echo "Note: cancelled and skipped both count as not-passed."
             exit 1
           fi
-          echo "All critical jobs passed (test + lint + coverage + security)"
+          echo "All critical jobs passed (test + lint + coverage + security, less what is printed above as not run or not measured)"

@@ -20,6 +20,8 @@ jobs:
         run: bash scripts/test-roadmap-fragment-parity-shallow.sh
       - name: Only the job gate may leave the runners of runs_on, and only when the caller asks
         run: bash scripts/test-gate-seat.sh
+      - name: SKIP-ON-PR (only test, security, provenance, only on a pull request; RED->GREEN)
+        run: bash scripts/test-skip-on-pull-request.sh
       - name: Lint workflow YAML
         shell: bash
         run: |
