@@ -522,7 +522,9 @@ jobs:
           fi
           rc=0; run_scope $RUN $TEST_SCOPE $TEST_ARGS || rc=$?
           if [ "$rc" -eq 75 ]; then rc=0; run_scope $RUN --lib -p "$REPO_NAME" $TEST_ARGS || rc=$?; fi
-          if [ "$rc" -eq 75 ]; then rc=0; run_scope $RUN $TEST_ARGS || rc=$?; fi
+          # nextest exits 4 ("no tests to run") for a crate with a lib and no unit tests: a `--lib` call that found none
+          # goes on to the run without `--lib`. That run decides; its own exit 4 is red.
+          if [ "$rc" -eq 75 ] || { [ "$rc" -eq 4 ] && [ "$RUN" = "nextest run" ]; }; then rc=0; run_scope $RUN $TEST_ARGS || rc=$?; fi
           if [ "$rc" -ne 0 ]; then
             echo "::error::Tests failed (exit $rc) — a test failure is never retried on a narrower scope"
             exit 1
