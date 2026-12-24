@@ -37,6 +37,13 @@ on:
         required: false
         default: '["self-hosted","clean-room","X64"]'
         type: string
+      light_runs_on:
+        description: >-
+          JSON array of runner labels for the `security` and `provenance` jobs, which run without a container.
+          Empty (the default) means as `runs_on`.
+        required: false
+        default: ''
+        type: string
       test_args:
         description: 'Extra args for cargo test (e.g. --features cli)'
         required: false
@@ -1574,7 +1581,7 @@ jobs:
     # NO-FORK-1: inert for a fork-head PR (see fork-guard); other events unchanged.
     if: ${{ (!startsWith(github.event_name, 'pull_request') || github.event.pull_request.head.repo.full_name == github.repository) }}
     name: security
-    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    runs-on: ${{ fromJSON(inputs.light_runs_on != '' && inputs.light_runs_on || inputs.runs_on) }}
     timeout-minutes: 10
     # Rule 8: Security is a required check — no more continue-on-error.
     # Advisory exemptions go in .cargo/audit.toml, not in CI skip logic.
@@ -2189,7 +2196,7 @@ jobs:
     # than a bet: if OIDC really does fail here, the job goes advisory-red and
     # nothing blocks. Verify by confirming an attestation is still produced
     # (gh attestation list) before treating this as settled.
-    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    runs-on: ${{ fromJSON(inputs.light_runs_on != '' && inputs.light_runs_on || inputs.runs_on) }}
     timeout-minutes: 5
     continue-on-error: true
     permissions:
