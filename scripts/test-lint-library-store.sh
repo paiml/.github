@@ -35,7 +35,7 @@ fake(){ local ws=$1 d=$2 n i=0; mkdir -p "$ws" "$d" "$t/nostore"
     echo "$n" > "$d/debug/build/$n-$h/out/gen.rs"; echo "$n" > "$d/debug/deps/lib$n-$h.rmeta"; echo "$n" > "$d/debug/deps/$n-$h.d"; done
   echo bin > "$d/debug/app"; }
 entries(){ find "$1" -mindepth 1 -maxdepth 1 ! -name '.*' | wc -l; }
-listing(){ ( cd "$1" 2>/dev/null && find . -type f ! -name .complete ! -path './.sov*' | sort | tr '\n' ' ' ); }
+listing(){ ( cd "$1" 2>/dev/null && find . -type f ! -name .complete ! -path './.sov*' | LC_ALL=C sort | tr '\n' ' ' ); }
 WANT='./debug/.fingerprint/dep-0000000000000005/fp ./debug/build/dep-0000000000000005/out/gen.rs ./debug/deps/dep-0000000000000005.d ./debug/deps/libdep-0000000000000005.rmeta '
 
 # rows SCRIPTS_DIR: prints one line per row, "ok <row>" or "FAIL <row>".
