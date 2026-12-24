@@ -171,8 +171,22 @@ jobs:
           if [ -f rustfmt.toml ] && grep -qE 'imports_granularity|group_imports|format_code_in_doc_comments|comment_width|format_strings' rustfmt.toml; then
             NEEDS_NIGHTLY=true
           fi
-          if [ "$NEEDS_NIGHTLY" = "true" ] && rustup run nightly rustfmt --version >/dev/null 2>&1; then
-            cargo +nightly fmt --all -- --check
+          if [ "$NEEDS_NIGHTLY" = "true" ]; then
+            # One exact nightly. If the runner has it, nothing is installed. If not, exactly this one is installed
+            # beside the others, under a lock. The default is never changed.
+            RUST_FMT_RELEASE=nightly-2025-11-21
+            have() { rustup run "$RUST_FMT_RELEASE" rustfmt --version >/dev/null 2>&1; }
+            if have; then
+              echo "rustfmt $RUST_FMT_RELEASE: already on this runner, nothing installed"
+            else
+              (
+                flock -w 300 9 || exit 1
+                if have; then echo "rustfmt $RUST_FMT_RELEASE: another job installed it while this one waited"; exit 0; fi
+                rustup toolchain install "$RUST_FMT_RELEASE" --profile minimal -c rustfmt --no-self-update || exit 1
+                echo "rustfmt $RUST_FMT_RELEASE: was missing, installed beside the others"
+              ) 9>"$(rustup show home)/.ci-toolchain-install.lock" || { echo "::error::rustfmt $RUST_FMT_RELEASE is not on this runner and could not be installed"; exit 1; }
+            fi
+            cargo "+$RUST_FMT_RELEASE" fmt --all -- --check
           else
             cargo fmt --all -- --check
           fi
