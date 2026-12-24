@@ -24,6 +24,16 @@ if [ -z "$others" ]; then ok "no other job reads the input"; else bad "another j
 default=$(awk '$0=="      skip_on_pull_request:"{g=1;next} g&&(/^      [^ ]/||/^[^ ]/){exit} g&&/^        default:/' "$f")
 if [ "$default" = "        default: ''" ]; then ok "the input is empty by default"; else bad "the input is not empty by default: $default"; fi
 
+# A step that only a pull request runs, or that reads the request, would run on NO event inside a job the request leaves out.
+for j in test security provenance; do
+    got=$(job "$j" | grep -E "^        if:.*pull_request|github\.event\.pull_request\.(base|head)" | head -n 1)
+    if [ -z "$got" ]; then ok "$j has no step for pull requests only"; else bad "$j has a step that only a pull request can run: $got"; fi
+done
+parity=$(job lint | awk '/^      - name: roadmap-fragment-parity$/{g=1;next} g&&/^      - /{exit} g&&/^        if:/')
+if [ "$parity" = "        if: \${{ github.event_name == 'pull_request' }}" ]; then ok "roadmap-fragment-parity is in lint, on pull requests"; else bad "roadmap-fragment-parity is not in lint on pull requests: $parity"; fi
+if job lint | grep '^    if:' >/dev/null; then bad "lint has a condition: its steps could be left out"; else ok "lint has no condition"; fi
+job provenance | grep '^    continue-on-error: true$' >/dev/null && ok "provenance is continue-on-error: a failed attest reads as success" || bad "provenance changed: judge its failure again"
+
 # the script of the step "Check results", as it stands
 awk '/^  gate:$/{g=1} g&&/^        run: \|$/{r=1;next} r' "$f" | sed 's/^          //' >"$t/gate.sh"
 grep -q 'for pair in' "$t/gate.sh" || bad "the script of gate was not found"
@@ -44,6 +54,7 @@ row "left out, but they ran and passed"       green pull_request "$all" $S $S $K
 i=0
 for j in test security provenance; do
     for r in failure cancelled ""; do
+        if [ "$j" = provenance ] && [ "$r" = failure ]; then continue; fi # continue-on-error: cannot be produced
         v=($S $S $S); v[i]=$r
         row "$j named, result '${r:-missing}'"  red pull_request "$all" "${v[0]:-}" $S $K "${v[1]:-}" "${v[2]:-}"
     done
@@ -62,6 +73,7 @@ for w in lint coverage gate tests Test '*' 'test,security'; do
 done
 row "unknown word on a push"                  red push "lint"       $S $S $S $S $S
 row "push, all ran"                           green push "$all"     $S $S $K $S $S
+row "a failed attest (the job reads success)"   green push "$all"     $S $S $K $S $S
 
 if [ -z "${SKIP_INNER:-}" ]; then
     mkdir -p "$t/m/.github/workflows"
@@ -76,9 +88,10 @@ if [ -z "${SKIP_INNER:-}" ]; then
     plant "a skip accepted for any job"     's/ && \[\[ "\$left_out" == \*" \$job "\* \]\]//' "skipped and not named"
     plant "lint may be named"               's/test|security|provenance) left_out/test|security|provenance|lint) left_out/' "unknown word 'lint'"
     plant "a typing mistake is let pass"    's/is not one of test, security, provenance"; exit 1/is not one of test, security, provenance"/' "unknown word 'tests'"
-    plant "provenance never judged"         's/provenance_pair="provenance:.*" ;; esac$/: ;; esac/' "provenance named, result 'failure'"
+    plant "provenance never judged"         's/provenance_pair="provenance:.*" ;; esac$/: ;; esac/' "provenance named, result 'cancelled'"
     plant "test with needs"                 '/^  test:$/,/^    runs-on:/ s/^    name: test$/&\n    needs: [lint]/' "test has needs"
     plant "security left out on push too"   "/^  security:\$/,/^    runs-on:/ s/github.event_name == 'pull_request' \&\& //" "security: condition"
+    plant "a pull-request step in security" 's/^      - name: Audit$/&\n        if: ${{ github.event_name == \x27pull_request\x27 }}/' "security has a step"
     plant "a list by default"               '/^      skip_on_pull_request:$/,/type:/ s/default: .*/default: test/' "not empty by default"
 fi
 exit $fail

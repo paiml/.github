@@ -12,9 +12,9 @@ awk '/- name: roadmap-fragment-parity/{s=1;next} s&&/^      - name:/{exit} s&&/^
 [ -s "$T/step.sh" ] || { echo "FAIL: could not extract the step"; exit 2; }
 rc=0
 if grep -v '^[[:space:]]*#' "$T/step.sh" | grep -q 'git fetch'; then echo "FAIL: step makes a network fetch"; rc=1; else echo "ok: step has no git fetch"; fi
-# the security job's checkout must carry fetch-depth: 0
-sec=$(awk '/^  security:/{s=1;next} s&&/^  [a-z-]+:$/{exit} s' "$WF")
-if printf '%s\n' "$sec" | grep -A4 'actions/checkout' | grep -q 'fetch-depth: 0'; then echo "ok: security checkout is fetch-depth: 0"; else echo "FAIL: security checkout lacks fetch-depth: 0"; rc=1; fi
+# the lint job (it holds the step, and no pull request leaves it out) must check out with fetch-depth: 0
+sec=$(awk '/^  lint:/{s=1;next} s&&/^  [a-z-]+:$/{exit} s' "$WF")
+if printf '%s\n' "$sec" | grep -A4 'actions/checkout' | grep -q 'fetch-depth: 0'; then echo "ok: lint checkout is fetch-depth: 0"; else echo "FAIL: lint checkout lacks fetch-depth: 0"; rc=1; fi
 
 g() { git -c user.name=t -c user.email=t@t -c commit.gpgsign=false "$@"; }
 O="$T/origin"

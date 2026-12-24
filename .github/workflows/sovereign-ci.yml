@@ -572,6 +572,86 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # roadmap-fragment-parity reads BASE_SHA/HEAD_SHA; full history means 0 fetches later.
+          fetch-depth: 0
+      # Here, not in `security`: a caller may leave that job out of a pull request, the only event this step runs on.
+      - name: roadmap-fragment-parity
+        # PMAT-1363 / paiml/aprender#3296. docs/roadmaps/roadmap.yaml is a
+        # GENERATED aggregate of docs/roadmaps/entries/<id>.yaml. A pull request
+        # therefore writes ONE fragment, named for its own Pmat-Ticket trailer,
+        # and never touches the aggregate.
+        #
+        # WHY: every PR writing the roadmap makes it a shared mutable file on the
+        # merge path — Amdahl serial fraction 1, so N pull requests contend on one
+        # file however disjoint their code is. Measured in paiml/aprender
+        # 2026-09-15: 146 PRs opened over 10 days against 88 merged, and of the
+        # last 25 merge_group CI runs 7 succeeded and 15 were CANCELLED. A unique
+        # filename per ticket makes them pairwise disjoint by construction.
+        #
+        # OPT-IN ON entries/ AND AN UNTRACKED AGGREGATE (see NOT-ACTIVE below),
+        # AND THAT IS LOAD-BEARING. This workflow runs in
+        # every consumer repo, and the ones that have not migrated still write
+        # roadmap.yaml legitimately. Failing them would be the shape that took
+        # every consumer red when `continue-on-error` was removed upstream: a gate
+        # armed here lands everywhere at once. No entries/ dir => NOT-RUN, said
+        # out loud, never a silent pass (the same discipline as roadmap-valid
+        # above: a result that was not measured must never read as a pass).
+        #
+        # This is the bespoke form. It becomes `pmat comply` once pmat ships the
+        # check (paiml/paiml-mcp-agent-toolkit#1363) — tracked, not forgotten.
+        if: ${{ github.event_name == 'pull_request' }}
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          [ -z "${GITHUB_WORKSPACE:-}" ] || git config --global --fixed-value --get safe.directory "$GITHUB_WORKSPACE" >/dev/null || git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          entries=docs/roadmaps/entries
+          aggregate=docs/roadmaps/roadmap.yaml
+          if [ ! -d "$entries" ]; then
+            echo "roadmap-fragment-parity: NOT-RUN — no $entries/ in this repo (not migrated)"
+            exit 0
+          fi
+          # GATE-JUNK-001 (infra#3711): a PR gate makes 0 network fetches. This job
+          # checks out with fetch-depth: 0, so BASE_SHA and HEAD_SHA (parents of the merge
+          # ref) are already local. Never fetch here: checkout strips credentials, so a
+          # fetch fails with "could not read Username" (rmedia#2517 run 42761731846).
+          if ! git cat-file -e "$BASE_SHA" 2>/dev/null; then
+            echo "::error::roadmap-fragment-parity: base $BASE_SHA is unreachable — a check that cannot read its input does not pass"
+            exit 1
+          fi
+          # ACTIVE ONLY ONCE THE AGGREGATE IS UNTRACKED (paiml/aprender#3709). A repo
+          # that has entries/ but still COMMITS roadmap.yaml has not migrated: its own
+          # roadmap-aggregate-check requires the committed file in sync, so arming here
+          # would refuse every PR it opens (measured on aprender's sovereign-ci pin bump
+          # for coverage_on, paiml/aprender#3676). Keyed on the BASE tree, not the PR
+          # head: a PR that re-adds the aggregate must not switch its own gate off, and
+          # the PR that deletes it (the migration) must not be refused by the gate that
+          # deletion arms. No flag to forget: migrating is what switches it on.
+          if git cat-file -e "$BASE_SHA:$aggregate" 2>/dev/null; then
+            echo "roadmap-fragment-parity: NOT-ACTIVE — $aggregate is TRACKED at the base (${BASE_SHA:0:9}), so this repo still commits the aggregate; the check arms by itself once it is untracked (paiml/aprender#3709)"
+            exit 0
+          fi
+          files=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")
+          bad=0
+          if printf '%s\n' "$files" | grep -qx "$aggregate"; then
+            echo "::error::roadmap-fragment-parity: $aggregate is GENERATED — run 'make roadmap-aggregate' on the default branch, never edit it in a PR"
+            bad=1
+          fi
+          trailers=$(git log --format='%(trailers:key=Pmat-Ticket,valueonly)' "$BASE_SHA..$HEAD_SHA" | tr -d ' ' | grep -v '^$' | sort -u || true)
+          n=0
+          while IFS= read -r f; do
+            case "$f" in "$entries"/*.yaml) ;; *) continue ;; esac
+            n=$((n + 1))
+            id="${f##*/}"; id="${id%.yaml}"
+            if ! printf '%s\n' "$trailers" | grep -qx "$id"; then
+              echo "::error::roadmap-fragment-parity: $f has no matching 'Pmat-Ticket: $id' trailer on this branch"
+              bad=1
+            fi
+          done <<< "$files"
+          [ "$bad" = 0 ] || exit 1
+          echo "roadmap-fragment-parity: ok — $n fragment(s), every one named for a Pmat-Ticket on this branch"
       - name: Install extra packages
         if: ${{ inputs.extra_pkgs != '' && inputs.container_image != '' }}
         run: |
@@ -1492,7 +1572,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # roadmap-fragment-parity reads BASE_SHA/HEAD_SHA; full history means 0 fetches later.
           fetch-depth: 0
       - name: roadmap-valid
         # BSE-09c (BSE-001 v1.2, infra PMAT-239): every repo's docs/roadmaps/roadmap.yaml
@@ -1528,82 +1607,6 @@ jobs:
             exit 1
           fi
           pmat work validate
-      - name: roadmap-fragment-parity
-        # PMAT-1363 / paiml/aprender#3296. docs/roadmaps/roadmap.yaml is a
-        # GENERATED aggregate of docs/roadmaps/entries/<id>.yaml. A pull request
-        # therefore writes ONE fragment, named for its own Pmat-Ticket trailer,
-        # and never touches the aggregate.
-        #
-        # WHY: every PR writing the roadmap makes it a shared mutable file on the
-        # merge path — Amdahl serial fraction 1, so N pull requests contend on one
-        # file however disjoint their code is. Measured in paiml/aprender
-        # 2026-09-15: 146 PRs opened over 10 days against 88 merged, and of the
-        # last 25 merge_group CI runs 7 succeeded and 15 were CANCELLED. A unique
-        # filename per ticket makes them pairwise disjoint by construction.
-        #
-        # OPT-IN ON entries/ AND AN UNTRACKED AGGREGATE (see NOT-ACTIVE below),
-        # AND THAT IS LOAD-BEARING. This workflow runs in
-        # every consumer repo, and the ones that have not migrated still write
-        # roadmap.yaml legitimately. Failing them would be the shape that took
-        # every consumer red when `continue-on-error` was removed upstream: a gate
-        # armed here lands everywhere at once. No entries/ dir => NOT-RUN, said
-        # out loud, never a silent pass (the same discipline as roadmap-valid
-        # above: a result that was not measured must never read as a pass).
-        #
-        # This is the bespoke form. It becomes `pmat comply` once pmat ships the
-        # check (paiml/paiml-mcp-agent-toolkit#1363) — tracked, not forgotten.
-        if: ${{ github.event_name == 'pull_request' }}
-        shell: bash
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -euo pipefail
-          entries=docs/roadmaps/entries
-          aggregate=docs/roadmaps/roadmap.yaml
-          if [ ! -d "$entries" ]; then
-            echo "roadmap-fragment-parity: NOT-RUN — no $entries/ in this repo (not migrated)"
-            exit 0
-          fi
-          # GATE-JUNK-001 (infra#3711): a PR gate makes 0 network fetches. The security job
-          # checks out with fetch-depth: 0, so BASE_SHA and HEAD_SHA (parents of the merge
-          # ref) are already local. Never fetch here: checkout strips credentials, so a
-          # fetch fails with "could not read Username" (rmedia#2517 run 42761731846).
-          if ! git cat-file -e "$BASE_SHA" 2>/dev/null; then
-            echo "::error::roadmap-fragment-parity: base $BASE_SHA is unreachable — a check that cannot read its input does not pass"
-            exit 1
-          fi
-          # ACTIVE ONLY ONCE THE AGGREGATE IS UNTRACKED (paiml/aprender#3709). A repo
-          # that has entries/ but still COMMITS roadmap.yaml has not migrated: its own
-          # roadmap-aggregate-check requires the committed file in sync, so arming here
-          # would refuse every PR it opens (measured on aprender's sovereign-ci pin bump
-          # for coverage_on, paiml/aprender#3676). Keyed on the BASE tree, not the PR
-          # head: a PR that re-adds the aggregate must not switch its own gate off, and
-          # the PR that deletes it (the migration) must not be refused by the gate that
-          # deletion arms. No flag to forget: migrating is what switches it on.
-          if git cat-file -e "$BASE_SHA:$aggregate" 2>/dev/null; then
-            echo "roadmap-fragment-parity: NOT-ACTIVE — $aggregate is TRACKED at the base (${BASE_SHA:0:9}), so this repo still commits the aggregate; the check arms by itself once it is untracked (paiml/aprender#3709)"
-            exit 0
-          fi
-          files=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")
-          bad=0
-          if printf '%s\n' "$files" | grep -qx "$aggregate"; then
-            echo "::error::roadmap-fragment-parity: $aggregate is GENERATED — run 'make roadmap-aggregate' on the default branch, never edit it in a PR"
-            bad=1
-          fi
-          trailers=$(git log --format='%(trailers:key=Pmat-Ticket,valueonly)' "$BASE_SHA..$HEAD_SHA" | tr -d ' ' | grep -v '^$' | sort -u || true)
-          n=0
-          while IFS= read -r f; do
-            case "$f" in "$entries"/*.yaml) ;; *) continue ;; esac
-            n=$((n + 1))
-            id="${f##*/}"; id="${id%.yaml}"
-            if ! printf '%s\n' "$trailers" | grep -qx "$id"; then
-              echo "::error::roadmap-fragment-parity: $f has no matching 'Pmat-Ticket: $id' trailer on this branch"
-              bad=1
-            fi
-          done <<< "$files"
-          [ "$bad" = 0 ] || exit 1
-          echo "roadmap-fragment-parity: ok — $n fragment(s), every one named for a Pmat-Ticket on this branch"
       - name: Install extra packages
         if: ${{ inputs.extra_pkgs != '' && inputs.container_image != '' }}
         run: |
@@ -1922,7 +1925,8 @@ jobs:
             esac
           done
           set +f
-          # `provenance` is judged only for a caller that names it, as before for everybody else.
+          # `provenance` is judged only for a caller that names it, and then only for skipped, cancelled or missing:
+          # the job is continue-on-error, so a failed attest reads as success here, as before.
           provenance_pair=""
           case "$left_out" in *" provenance "*) provenance_pair="provenance:${{ needs.provenance.result }}" ;; esac
           for pair in \
