@@ -87,6 +87,13 @@ rows(){ local s=$1 r; r=$(mktemp -d "$t/r.XXXXXX"); local st=$r/store ws=$r/ws e
   mkdir -p "$r/ws3" "$r/s5"; { pkg app 0.1.0; pkg dep 1.0.0; } > "$r/ws3/Cargo.lock"
   step seed "$s" "$r/ws3" "$r/mig" "$r/s5" true; fake "$r/ws3" "$r/mig"; step seed "$s" "$r/ws3" "$r/mig" "$r/s5" true; step save "$s" "$r/ws3" "$r/mig" "$r/s5" true
   row "a package that was a path package never reaches the store" [ "$(entries "$r/s5")" = 0 ]
+  # Rust 1.100 and later: build/<name>/<hash>/. An own package "dep-own" is not the outside package "dep".
+  mkdir -p "$r/ws4" "$r/s7"; { pkg dep-own 0.1.0; pkg dep 1.0.0 "registry+https://example.invalid/i"; } > "$r/ws4/Cargo.lock"
+  step seed "$s" "$r/ws4" "$r/new" "$r/s7" true
+  mkdir -p "$r/new/debug/.fingerprint"   # empty, as a seeded folder has it
+  for n in dep dep-own; do mkdir -p "$r/new/debug/build/$n/01/fingerprint" "$r/new/debug/build/$n/01/out"; : > "$r/new/debug/build/$n/01/fingerprint/fp"; : > "$r/new/debug/build/$n/01/out/lib.rmeta"; done
+  step save "$s" "$r/ws4" "$r/new" "$r/s7" true
+  row "of the new layout the store holds the outside library only" [ "$(listing "$r"/s7/*)" = './debug/build/dep/01/fingerprint/fp ./debug/build/dep/01/out/lib.rmeta ' ]
   # a store that cannot be written (here: it is a file), and a save that fails half way (here: cp fails).
   : > "$r/notdir"; step seed "$s" "$ws" "$r/main" "$r/notdir" true; : > "$t/log"
   warned(){ step save "$s" "$ws" "$r/main" "$1" true && grep -F '::warning::lint store' "$t/log" >/dev/null; }
@@ -118,7 +125,7 @@ planted(){ local name=$1 file=$2 red; rm -rf "${t:?}/m"; cp -r "$t/real" "$t/m"
   [ -n "$red" ] && ok "planted '$name' is red: $red" || bad "planted '$name' stayed green"; }
 planted "a pull request may write"    save.sh 's/\[ "\$SOV_STORE_WRITE" = true \] && //'
 planted "a pull request mounts rw"    wf.yml  "s/\&\& ':ro' || ''/\&\& '' || ''/"
-planted "own packages stay in"        save.sh 's/ && \[ -n "\${outside\[\${base%-\*}\]:-}" \]//'
+planted "own packages stay in"        save.sh 's/ && \[ -n "\${outside\[\$name\]:-}" \]//'
 planted "half written entry is used"  seed.sh 's/\[ -f "\$src\/.complete" \] && //g'
 planted "compiler not in the key"     seed.sh 's/rustc -vV; //'
 planted "lock file not in the key"    seed.sh 's/cat Cargo.lock; }/true; }/'
@@ -130,6 +137,7 @@ planted "path history forgotten"     save.sh 's/ "\$CARGO_TARGET_DIR"\/\.sov-loc
 planted "a failed save fails the job" save.sh '/^trap .*ERR$/d'
 planted "writer may remove its own entry" save.sh '/\[ "\$old" != "\$dst" \] || continue/d'
 planted "seed folder named by process id" seed.sh 's/tmp="\$(mktemp.*# its own name$/tmp="$CARGO_TARGET_DIR\/.seed.$$"; mkdir -p "$tmp"/'
+planted "new layout: a name cut at its hyphen" save.sh 's/name=\$base; \[ -z "\$old" \] || //'
 
 # ---- real cargo: one shared folder is green on wrong code, the store is red ----
 cargo_cases(){
@@ -169,10 +177,10 @@ cargo_cases(){
   # 3: one pull request's build script overwrites the outside library with one that is not deprecated.
   ws "$r/w3" 'fn main() {}'; mkdir -p "$r/s3"
   dep ''; clip "$r/w3" "$r/other" || { bad "claim 3 variant: $(tail -n 5 "$r/clip.log")"; return; }; dep '#[deprecated]'
-  local lib; lib=$(find "$r/other/debug/deps" -name 'libdep-*.rmeta' | head -n 1)
+  local lib rel; lib=$(find "$r/other/debug" -name 'libdep-*.rmeta' | head -n 1); rel=${lib#"$r/other/debug/"}; rel=${rel#build/}   # as seen from OUT_DIR/../../..
   lint "$r/w3" "$r/main3" "$r/s3" true || { bad "claim 3 main: $(tail -n 5 "$r/clip.log")"; return; }
   ws "$r/evil" 'fn main() {}'
-  printf 'fn main() { let o = std::env::var("OUT_DIR").unwrap(); std::fs::copy("%s", format!("{o}/../../../deps/%s")).unwrap(); }\n' "$lib" "${lib##*/}" > "$r/evil/build.rs"
+  printf 'fn main() { let o = std::env::var("OUT_DIR").unwrap(); std::fs::copy("%s", format!("{o}/../../../%s")).unwrap(); }\n' "$lib" "$rel" > "$r/evil/build.rs"
   clip "$r/evil" "$r/main3" || bad "claim 3: the writing build script did not run on the shared folder"
   lint "$r/evil" "$r/evilpr" "$r/s3" false || bad "claim 3: the writing build script did not run with the store"
   ws "$r/w3b" 'fn main() { dep::old(); }'

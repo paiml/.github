@@ -896,9 +896,12 @@ jobs:
             tmp="$(mktemp -d "$SOV_STORE/.tmp.XXXXXX")"; chmod 755 "$tmp"
             mkdir -p "$tmp/debug/.fingerprint" "$tmp/debug/build" "$tmp/debug/deps"
             # Only what belongs to an outside package is copied in; everything else never reaches the store.
+            # Before Rust 1.100 a unit is <name>-<hash> and its files lie in deps/. Since then build/<name>/ holds them all.
+            set -- "$CARGO_TARGET_DIR"/debug/.fingerprint/*; old=; [ ! -e "$1" ] || old=1   # an entry, not the folder: a seed leaves it empty
             for unit in "$CARGO_TARGET_DIR"/debug/.fingerprint/* "$CARGO_TARGET_DIR"/debug/build/*; do
               base="${unit##*/}"
-              [ -d "$unit" ] && [ -n "${outside[${base%-*}]:-}" ] || continue
+              name=$base; [ -z "$old" ] || name=${base%-*}
+              [ -d "$unit" ] && [ -n "${outside[$name]:-}" ] || continue
               cp -a "$unit" "$tmp/${unit#"$CARGO_TARGET_DIR"/}"
               hashes[${base##*-}]=1
             done
@@ -908,17 +911,16 @@ jobs:
               [ -f "$file" ] && [ -n "${hashes[${base##*-}]:-}" ] && files+=("$file")
             done
             size_mb=0
-            if [ "${#files[@]}" -gt 0 ]; then
-              cp -a -t "$tmp/debug/deps" -- "${files[@]}"
-              size_mb="$(du -sm "$tmp" | cut -f1)"
-            fi
-            if [ "${#files[@]}" -gt 0 ] && [ "$size_mb" -le "$max_mb" ]; then
+            [ "${#files[@]}" -eq 0 ] || cp -a -t "$tmp/debug/deps" -- "${files[@]}"
+            made="$(find "$tmp/debug" -type f \( -path "$tmp/debug/deps/*" -o -path "$tmp/debug/build/*/*/out/*" \) | wc -l)"
+            [ "$made" -eq 0 ] || size_mb="$(du -sm "$tmp" | cut -f1)"
+            if [ "$made" -gt 0 ] && [ "$size_mb" -le "$max_mb" ]; then
               touch "$tmp/.complete"
               # Renamed into place: a reader never sees half an entry. A second writer of the same key loses.
               mv -T "$tmp" "$dst" || echo "lint store: entry already there"
-              echo "lint store: saved ${#files[@]} files, ${size_mb} MB"
+              echo "lint store: saved $made files, ${size_mb} MB"
             else
-              echo "::warning::lint store: not saved (${#files[@]} files, ${size_mb} MB, limit ${max_mb} MB)"
+              echo "::warning::lint store: not saved ($made files, ${size_mb} MB, limit ${max_mb} MB)"
             fi
             rm -rf "${tmp:?}"
           fi
