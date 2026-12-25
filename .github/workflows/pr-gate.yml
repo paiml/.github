@@ -3,7 +3,7 @@
 # Reusable workflow called by all paiml repos. Lives in the public
 # paiml/.github repo so both public and private callers can reference it.
 #
-# Policy: only org members and explicitly allowlisted external
+# Policy: only people who may push to the repository, bots and allowlisted
 # contributors may open pull requests. Unauthorized PRs are closed
 # immediately with a polite comment.
 #
@@ -29,15 +29,14 @@ jobs:
     #
     # The original rationale for ubuntu-latest was that untrusted PR code must not
     # execute on self-hosted infra. That concern does not apply to THIS job: it has
-    # exactly two steps (a bash step, which holds the org credential, and a close step), and there is NO `actions/checkout`
+    # exactly two steps (a bash step, which holds the job token, and a close step), and there is NO `actions/checkout`
     # anywhere in this workflow. No PR-authored code is ever fetched or run here —
     # the job only reads `context.payload` and calls the API. If a checkout step is
     # ever added, this decision must be revisited.
     # Fork PRs never run this privileged job (pull_request_target removed; callers use pull_request).
     if: github.event.pull_request.head.repo.full_name == github.repository
     timeout-minutes: 22
-    # gate-light-org: the bash step below uses the runner's ambient org auth, so only a seat
-    # carrying gate-light-org may run authorize; plain gate-light seats must never run it.
+    # The step below no longer uses the runner's own sign-in; gate-light-org leaves this list in a later change.
     runs-on: [self-hosted, gate-light, gate-light-org]
     permissions:
       pull-requests: write
@@ -48,48 +47,39 @@ jobs:
         env:
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           PR_AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
         run: |
           set -uo pipefail
 
-          # ==============================================================
-          # WHY THIS USES THE RUNNER'S AMBIENT ORG AUTH
-          #
-          # Two different APIs have now been caught giving this gate a
-          # confidently wrong answer, both for the same underlying reason:
-          # the default GITHUB_TOKEN cannot see PRIVATE org memberships,
-          # and every paiml owner's membership is private.
-          #
-          #   1. `orgs.checkMembershipForUser` with GITHUB_TOKEN answers 404
-          #      for a private member -- byte-for-byte identical to "not a
-          #      member". This closed @noahgift's PRs until he was
-          #      allowlisted by name (#12), then closed @alfredodeza's
-          #      paiml/infra#340 twice while `gate` and `validate` were
-          #      green on the same commit.
-          #
-          #   2. `author_association` from the payload looked like the fix
-          #      -- the REST API reports MEMBER for those same PRs. It is
-          #      NOT the fix. MEASURED on the live webhook for #340:
-          #      author_association=COLLABORATOR. GitHub downgrades the
-          #      payload's association for private members too, so a real
-          #      org owner is indistinguishable from an outside
-          #      collaborator. That attempt (#54) is what this replaces.
-          #
-          # The runner's ambient `gh` auth holds admin:org and therefore
-          # sees the truth. This is the same decision, for the same reason,
-          # already taken by lane-liveness.sh (CLAUDE.md: "Uses the
-          # runner's ambient org gh auth -- never github.token").
-          #
-          # Safe here: this job has exactly ONE input it does not control,
-          # a login string, and there is NO actions/checkout anywhere in
-          # this workflow. No PR-authored code is fetched or run.
-          # ==============================================================
+          # The question is "may this author push to this repository", asked with
+          # the JOB'S OWN token. No person's sign-in is needed, and an empty config
+          # folder keeps out any sign-in that lies on the machine.
+          # Not "is this an org member": that token cannot see PRIVATE memberships,
+          # and the payload's `author_association` hides them too. Both have closed
+          # owners' PRs (#12, #54).
+          [ -n "${GH_TOKEN:-}" ] || { echo "::error::pr-gate has no job token -- not asking with anything else"; exit 1; }
+          GH_CONFIG_DIR=$(mktemp -d "${RUNNER_TEMP:?}/gh-empty.XXXXXX") || exit 1
+          export GH_CONFIG_DIR
 
-          ORG=paiml
+          # Answers: allowed | refused | indeterminate. `indeterminate` ("I could
+          # not ask") must NEVER collapse into `refused`: never close on it.
+          rights() {
+            local resp level
+            if resp=$(gh api "repos/${REPO}/collaborators/$1/permission" 2>/dev/null); then
+              level=$(printf '%s' "$resp" | jq -r '.permission // ""' 2>/dev/null) || level=""
+            else
+              # No such name is a 404 that says so. Any other failure is no answer.
+              level=$(printf '%s' "$resp" | jq -r 'if (.message // "") | endswith("is not a user") then "none" else "" end' 2>/dev/null) || level=""
+            fi
+            case "$level" in
+              admin|maintain|write) echo allowed ;;
+              read|triage|none)     echo refused ;;
+              *)                    echo indeterminate ;;
+            esac
+          }
 
-          # Deliberately NOT the workflow token: that token is the blind
-          # instrument this whole file exists to route around.
-          unset GITHUB_TOKEN GH_TOKEN
-
+          # No longer called: the next change removes these functions and their test.
           # Returns: member | notmember | indeterminate
           # `indeterminate` is a THIRD answer and must never collapse into
           # `notmember` -- conflating "they are not a member" with "I could
@@ -143,20 +133,20 @@ jobs:
 
           # --------------------------------------------------------------
           # PROBE THE INSTRUMENT BEFORE TRUSTING ITS VERDICT.
-          # A membership check that cannot see members reports everyone as
+          # A check that cannot see who may push reports everyone as
           # an outsider, and that is precisely how this gate failed twice.
           # So it must answer a known member and a known non-member
           # correctly, right now, on this runner, before it is allowed to
           # judge anybody.
           # --------------------------------------------------------------
-          PROBE_MEMBER=noahgift                          # org owner, private membership
+          PROBE_MEMBER=noahgift                          # org owner: may push everywhere
           PROBE_STRANGER=paiml-pr-gate-sentinel-no-such-user
 
-          probe_pos=$(membership "$PROBE_MEMBER")
-          probe_neg=$(membership "$PROBE_STRANGER")
-          echo "instrument probe: ${PROBE_MEMBER}=${probe_pos} (want member), ${PROBE_STRANGER}=${probe_neg} (want notmember)"
+          probe_pos=$(rights "$PROBE_MEMBER")
+          probe_neg=$(rights "$PROBE_STRANGER")
+          echo "instrument probe: ${PROBE_MEMBER}=${probe_pos} (want allowed), ${PROBE_STRANGER}=${probe_neg} (want refused)"
 
-          if [ "$probe_pos" != "member" ] || [ "$probe_neg" != "notmember" ]; then
+          if [ "$probe_pos" != "allowed" ] || [ "$probe_neg" != "refused" ]; then
             echo "::error::pr-gate instrument probe FAILED (${PROBE_MEMBER}=${probe_pos}, ${PROBE_STRANGER}=${probe_neg}) -- refusing to judge anyone with a check that cannot demonstrate both answers"
             # Fail RED and leave the PR OPEN. The harm is asymmetric and
             # measured: auto-closing a legitimate owner's PR has happened
@@ -169,7 +159,7 @@ jobs:
           # --------------------------------------------------------------
           # Decision.
           # --------------------------------------------------------------
-          # Explicitly allowlisted EXTERNAL contributors only. Org members
+          # Explicitly allowlisted EXTERNAL contributors only. Those who push
           # are authorized structurally, below -- adding one here is how
           # this gate hid its own blindness for four months.
           case "$PR_AUTHOR" in
@@ -188,21 +178,21 @@ jobs:
             exit 0
           fi
 
-          author_state=$(membership "$PR_AUTHOR")
-          echo "author=${PR_AUTHOR} type=${PR_AUTHOR_TYPE} membership=${author_state}"
+          author_state=$(rights "$PR_AUTHOR")
+          echo "author=${PR_AUTHOR} type=${PR_AUTHOR_TYPE} rights=${author_state}"
 
           case "$author_state" in
-            member)
+            allowed)
               echo "allow=true" >> "$GITHUB_OUTPUT"
-              echo "reason=active ${ORG} org member" >> "$GITHUB_OUTPUT"
-              echo "$PR_AUTHOR: active ${ORG} org member -- ALLOWED" ;;
-            notmember)
+              echo "reason=may push to this repository" >> "$GITHUB_OUTPUT"
+              echo "$PR_AUTHOR: may push -- ALLOWED" ;;
+            refused)
               echo "allow=false" >> "$GITHUB_OUTPUT"
-              echo "reason=not an active ${ORG} org member and not allowlisted" >> "$GITHUB_OUTPUT"
-              echo "$PR_AUTHOR: not a member -- REJECTED" ;;
+              echo "reason=no push access to this repository and not allowlisted" >> "$GITHUB_OUTPUT"
+              echo "$PR_AUTHOR: may not push -- REJECTED" ;;
             *)
               # Could not ask. Not a verdict. Never close on this.
-              echo "::error::could not determine ${ORG} membership for ${PR_AUTHOR} -- leaving the PR open for a human"
+              echo "::error::could not determine whether ${PR_AUTHOR} may push -- leaving the PR open for a human"
               exit 1 ;;
           esac
 
@@ -223,7 +213,7 @@ jobs:
               body: [
                 `Thank you for your interest in this project, @${author}.`,
                 '',
-                'This repository only accepts pull requests from organization members and authorized contributors. Your PR has been closed automatically.',
+                'This repository only accepts pull requests from people with push access and authorized contributors. Your PR has been closed automatically.',
                 '',
                 'If you believe you should have access, please open an issue to discuss your contribution first.',
               ].join('\n'),
