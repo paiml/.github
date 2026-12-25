@@ -482,15 +482,35 @@ jobs:
           # that work today.
           # FAIL-CLOSED (paiml/bashrs#604): a narrower retry used to run after ANY failure, so a
           # failing lib test in a workspace member was retried on the root package only and went
-          # green. Now a retry happens only when the run could not select a target: cargo reports
-          # "no library targets found" (exit 75 here), so no test ran. A test failure exits 1.
+          # green. Now a retry happens only when the run could not select a target: cargo's own
+          # "error: no library targets found" or "error: package ID specification .* did not match"
+          # at the start of a line (exit 75 here), AND nothing was compiled into a failure and no
+          # test ran (libtest or nextest lines). A test that prints the sentence stays red.
           # The tool itself falls back to cargo test only when cargo-nextest is missing.
           run_scope() {
             _log="$(mktemp)" || { echo "::error::mktemp failed"; return 1; }
-            _rc=0
-            cargo "$@" > "$_log" 2>&1 || _rc=$?
-            cat "$_log"
-            if [ "$_rc" -ne 0 ] && grep -q 'no library targets found' "$_log"; then _rc=75; fi
+            _rcf="$(mktemp)" || { rm -f "$_log"; echo "::error::mktemp failed"; return 1; }
+            _tee_rc=0
+            (
+              _c=0
+              CARGO_TERM_COLOR=never cargo "$@" 2>&1 || _c=$?
+              printf '%s\n' "$_c" > "$_rcf"
+            ) | tee "$_log" || _tee_rc=$?
+            _rc="$(cat "$_rcf")" || _rc=""
+            rm -f "$_rcf"
+            case "$_rc" in
+              ''|*[!0-9]*) _rc=1 ;;
+            esac
+            if [ "$_rc" -eq 0 ] && [ "$_tee_rc" -ne 0 ]; then
+              _rc=1
+            fi
+            if [ "$_rc" -ne 0 ] \
+               && grep -Eq '^error: (no library targets found|package ID specification .* did not match)' "$_log" \
+               && ! grep -Eq '^(running [0-9]+ tests?|test result:|error: could not compile)|^ *(Starting [0-9]+ tests? |Summary \[)' "$_log"; then
+              _rc=75
+            elif [ "$_rc" -eq 75 ]; then
+              _rc=1
+            fi
             rm -f "$_log"
             return "$_rc"
           }
@@ -502,7 +522,9 @@ jobs:
           fi
           rc=0; run_scope $RUN $TEST_SCOPE $TEST_ARGS || rc=$?
           if [ "$rc" -eq 75 ]; then rc=0; run_scope $RUN --lib -p "$REPO_NAME" $TEST_ARGS || rc=$?; fi
-          if [ "$rc" -eq 75 ]; then rc=0; run_scope $RUN $TEST_ARGS || rc=$?; fi
+          # nextest exits 4 ("no tests to run") for a crate with a lib and no unit tests: a `--lib` call that found none
+          # goes on to the run without `--lib`. That run decides; its own exit 4 is red.
+          if [ "$rc" -eq 75 ] || { [ "$rc" -eq 4 ] && [ "$RUN" = "nextest run" ]; }; then rc=0; run_scope $RUN $TEST_ARGS || rc=$?; fi
           if [ "$rc" -ne 0 ]; then
             echo "::error::Tests failed (exit $rc) — a test failure is never retried on a narrower scope"
             exit 1
