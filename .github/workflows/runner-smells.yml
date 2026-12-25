@@ -8,7 +8,8 @@ name: runner-smells
 #   jobs:
 #     runner-smells:
 #       uses: paiml/.github/.github/workflows/runner-smells.yml@<sha>
-#       with: { scanner_ref: <same sha> }
+#
+# The scanner is read at job.workflow_sha, the commit of this workflow file: the one the caller pinned.
 on:
   workflow_call:
     inputs:
@@ -21,7 +22,7 @@ on:
         type: string
         default: .github/runner-smells.baseline
       scanner_ref:
-        description: paiml/.github ref the scanner is read from; pass the same ref as the uses @ pin.
+        description: Ignored, kept so that callers that pass it stay valid. The scanner comes from the uses @ pin.
         type: string
         default: main
 
@@ -37,10 +38,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Scanner commit is this workflow file's own commit
+        shell: bash
+        env:
+          SCANNER_SHA: ${{ job.workflow_sha }}
+        run: |
+          [[ "$SCANNER_SHA" =~ ^[0-9a-f]+$ && ${#SCANNER_SHA} -eq 40 ]] || { echo "::error::job.workflow_sha is not a commit id; refusing to read the scanner from a moving ref"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: paiml/.github
-          ref: ${{ inputs.scanner_ref }}
+          ref: ${{ job.workflow_sha }}
           path: .runner-smells
           persist-credentials: false
       - name: Runner smells within baseline (RS-01..RS-12)
