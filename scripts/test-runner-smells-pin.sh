@@ -27,7 +27,7 @@ check() { # $1 workflow file
     /^        run: \|[[:space:]]*$/ { inrun = 1 }
     /^        shell: bash[[:space:]]*$/ { shell = 1 }
     /^          SCANNER_SHA: \$\{\{ job\.workflow_sha \}\}[[:space:]]*$/ { env = 1 }
-    /^[[:space:]]+repository:[[:space:]]*paiml\/\.github[[:space:]]*$/ { scanner = 1 }
+    /^[[:space:]]+repository:[[:space:]]*["\047]?paiml\/\.github["\047]?[[:space:]]*$/ { scanner = 1 }
     /^[[:space:]]+ref:/ { ref = $0; sub(/^[[:space:]]+ref:[[:space:]]*/, "", ref) }
     END {
       close_step()
@@ -66,6 +66,9 @@ for wf in $FILES; do
   case_ guard-skipped-by-if 1 '/name: Scanner commit/a\        if: false'
   case_ guard-ignored 1 '/name: Scanner commit/a\        continue-on-error: true'
   case_ job-ignored 1 '/^    timeout-minutes:/a\    continue-on-error: true'
+  case_ quoted-name 0 's/repository: paiml\/\.github/repository: "paiml\/.github"/'
+  case_ single-quoted-name 0 "s/repository: paiml\\/\\.github/repository: 'paiml\\/.github'/"
+  case_ quoted-moving-second 1 '/name: Runner smells within/i\      - uses: actions/checkout@v7\n        with:\n          repository: "paiml/.github"\n          ref: main'
 done
 echo "self-test: $pass passed, $fail failed"
 [ "$fail" = 0 ]
