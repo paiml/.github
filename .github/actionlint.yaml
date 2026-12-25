@@ -32,8 +32,11 @@ self-hosted-runner:
     - gate-light-org
     - public-gate
 # job.workflow_sha is documented by GitHub (contexts reference, job context; changelog of 2026-09-03)
-# and is newer than actionlint 1.7.12. Only this property, only in this file.
+# and is newer than actionlint 1.7.12. Only this property, only in these files.
 paths:
   .github/workflows/runner-smells.yml:
+    ignore:
+      - 'property "workflow_sha" is not defined in object type'
+  .github/workflows/sovereign-ci.yml:
     ignore:
       - 'property "workflow_sha" is not defined in object type'
