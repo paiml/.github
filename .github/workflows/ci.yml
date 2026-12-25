@@ -31,6 +31,8 @@ jobs:
         run: bash scripts/test-advisory-gate.sh
       - name: pr-gate membership is GraphQL-first, fail-closed (RED->GREEN)
         run: bash scripts/test-pr-gate-membership.sh --self-test
+      - name: pr-gate allows who may push, never closes on no answer (RED->GREEN)
+        run: bash scripts/test-pr-gate-rights.sh --self-test
       - name: TARGET-DIET workflow env + mutants (RED->GREEN)
         run: bash scripts/test-target-diet-env.sh
       - name: no pull-request-target guard (P0 security, RED->GREEN)
