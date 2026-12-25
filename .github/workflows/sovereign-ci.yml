@@ -835,6 +835,9 @@ jobs:
         # Was suppressed TWICE — `|| echo` swallowed the exit code and
         # `continue-on-error` swallowed the step — so removing either one alone
         # changed nothing and unformatted code merged green.
+        env:
+          # Explicit '' (paiml/.github#145): a pre-job hook can export a host RUSTC_WRAPPER via GITHUB_ENV.
+          RUSTC_WRAPPER: ''
         run: cargo fmt --all -- --check
       - name: Clippy
         env:
@@ -868,6 +871,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           SOV_ADVISORIES_DIFF_ONLY: ${{ inputs.advisories_diff_only }}
+          # Explicit '' (paiml/.github#145): cargo-deny never needs sccache, and a pre-job hook
+          # can export a host RUSTC_WRAPPER via GITHUB_ENV that the container does not have.
+          RUSTC_WRAPPER: ''
         run: |
           # forjar#422: the advisory-db clone is an anonymous git-over-HTTPS
           # fetch of a public repo, and GitHub answers the fleet's IP with 401
