@@ -51,6 +51,8 @@ jobs:
         run: bash scripts/test-runner-smells-pin.sh --self-test && bash scripts/test-runner-smells-pin.sh
       - name: infra-fetch-v1 (unified-gate infra sync, https when a token is passed, RED->GREEN)
         run: bash scripts/test-infra-fetch.sh --self-test && bash scripts/test-infra-fetch.sh
+      - name: Lint library store - only outside libraries, only main writes, shared folder red (RED->GREEN)
+        run: bash scripts/test-lint-library-store.sh
       - name: Lint workflow YAML
         # Was `yamllint -d relaxed`, provisioned on one machine pool only, so this job could not move off it (paiml/.github#149).
         # Its errors on workflow files: syntax and duplicate keys (actionlint, next step) and line ends (this script).
